@@ -425,7 +425,8 @@ body.is-webapp .view {
     background-image: linear-gradient(to right, rgba(0,0,0,0.06) 1px, transparent 1px); background-size: 25% 100%; }
 .week-ticks .week-track { height: 12px; background: none; border: none; overflow: visible; }
 .week-ticks .week-track span { position: absolute; transform: translateX(-50%); font-size: 0.6em; color: var(--text-faint); top: -2px; }
-.week-bar { position: absolute; top: 2px; bottom: 2px; background: var(--busy-dot); opacity: 0.85; border-radius: 3px; overflow: hidden; min-width: 3px; }
+#weekDetail:empty { display: none; }
+.week-bar { cursor: pointer; position: absolute; top: 2px; bottom: 2px; background: var(--busy-dot); opacity: 0.85; border-radius: 3px; overflow: hidden; min-width: 3px; }
 .week-bar span { font-size: 0.6em; color: #fff; padding: 0 3px; white-space: nowrap; line-height: 20px; }
 
 .friend-extra { display: flex; gap: 8px; align-items: center; margin-top: 2px; }

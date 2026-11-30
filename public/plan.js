@@ -48,6 +48,10 @@ async function initPlan() {
             Plan.selected = new Set(all ? [] : Plan.friends.map(f => f.id));
             renderChips();
         });
+        $('weekDays').addEventListener('click', (e) => {
+            const bar = e.target.closest('.week-bar');
+            if (bar) $('weekDetail').innerText = bar.closest('.week-row').querySelector('.week-label').innerText + ' · ' + bar.title;
+        });
         $('prevWeek').addEventListener('click', () => { Plan.weekOffset--; renderWeek(); });
         $('nextWeek').addEventListener('click', () => { Plan.weekOffset++; renderWeek(); });
         $('thisWeek').addEventListener('click', () => { Plan.weekOffset = 0; renderWeek(); });
@@ -361,6 +365,7 @@ async function cancelPlan(id) {
 async function renderWeek() {
     const box = $('weekDays');
     box.innerHTML = '<div class="empty-state">Loading…</div>';
+    $('weekDetail').innerText = '';
     try {
         const r = await apiFetch('/api/schedule/week?offset=' + Plan.weekOffset);
         const first = r.days[0], last = r.days[6];

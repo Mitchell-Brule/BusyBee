@@ -285,8 +285,10 @@ function wireAppChrome() {
         const label = document.querySelector('label[for="calendarFile"]');
         if (e.target.files.length) label.innerText = e.target.files[0].name;
     });
-    document.getElementById('prevMonth').onclick = () => { currentNavDate.setMonth(currentNavDate.getMonth() - 1); renderCalendarGrid(); };
-    document.getElementById('nextMonth').onclick = () => { currentNavDate.setMonth(currentNavDate.getMonth() + 1); renderCalendarGrid(); };
+    // Move from the 1st: "31 January plus a month" would land in March.
+    const showMonth = (step) => { currentNavDate.setMonth(currentNavDate.getMonth() + step, 1); renderCalendarGrid(); };
+    document.getElementById('prevMonth').onclick = () => showMonth(-1);
+    document.getElementById('nextMonth').onclick = () => showMonth(1);
     document.getElementById('addEventBtn').onclick = addManualEvent;
     // Picking a start fills in an end one hour later (still editable).
     document.getElementById('eventStart').onchange = (e) => {
@@ -518,7 +520,10 @@ async function importContacts() {
     const msg = document.getElementById('importMsg');
     const results = document.getElementById('importResults');
     const fileInput = document.getElementById('contactsFile');
-    if (!fileInput.files.length) return;
+    if (!fileInput.files.length) {
+        msg.hidden = false; msg.className = 'inline-msg error'; msg.innerText = 'Choose a .vcf contacts file first.';
+        return;
+    }
 
     msg.hidden = false; msg.className = 'inline-msg'; msg.innerText = 'Reading…';
     results.innerHTML = '';
@@ -582,7 +587,10 @@ async function fetchImportedEvents() {
 async function uploadCalendar() {
     const msg = document.getElementById('uploadMsg');
     const fileInput = document.getElementById('calendarFile');
-    if (!fileInput.files.length) return;
+    if (!fileInput.files.length) {
+        msg.hidden = false; msg.className = 'inline-msg error'; msg.innerText = 'Choose an .ics file first.';
+        return;
+    }
 
     msg.hidden = false; msg.className = 'inline-msg'; msg.innerText = 'Processing…';
     const formData = new FormData();
@@ -713,6 +721,7 @@ function showDayDetail(dateString, events) {
     }).join('');
     box.querySelectorAll('[data-del-event]').forEach(btn => {
         btn.onclick = async () => {
+            if (!tapAgain(btn, 'Delete?')) return;
             await apiFetch('/api/events/' + btn.dataset.delEvent, { method: 'DELETE' });
             await fetchImportedEvents();
             renderCalendarSources();
@@ -864,7 +873,7 @@ async function renderBlocks() {
             </div>`;
         }).join('');
         list.querySelectorAll('.switch[data-id]').forEach(sw => sw.onclick = () => toggleBlock(sw.dataset.id, sw.dataset.enabled !== 'true'));
-        list.querySelectorAll('[data-del]').forEach(btn => btn.onclick = () => deleteBlock(btn.dataset.del));
+        list.querySelectorAll('[data-del]').forEach(btn => btn.onclick = () => tapAgain(btn, 'Delete?') && deleteBlock(btn.dataset.del));
     } catch (err) {
         list.innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
     }
