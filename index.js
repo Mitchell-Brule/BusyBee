@@ -227,7 +227,9 @@ app.post('/api/auth/login', loginLimiter, asyncRoute(async (req, res) => {
     if (!row || !row.passwordHash || !bcrypt.compareSync(String(password), row.passwordHash)) {
         return res.status(401).json({ error: 'Incorrect email or password.' });
     }
-    if (LOCAL_ONLY_IDS.includes(row.id) && password === 'busybee123' && !isThisComputer(req)) {
+    // Judged by the stored password, not the text sent: a list ["busybee123"] and
+    // some longer strings match the same hash.
+    if (LOCAL_ONLY_IDS.includes(row.id) && !isThisComputer(req) && bcrypt.compareSync('busybee123', row.passwordHash)) {
         return res.status(403).json({ error: 'Demo accounts only work on the computer running BusyBee.' });
     }
 
@@ -563,6 +565,8 @@ app.get('/api/reminders/check', requireAuth, asyncRoute(async (req, res) => {
     const ready = [];
 
     for (const reminder of pending) {
+        // Either side can end a contact; only mutual ones may see free/busy.
+        if (!(await areFriends(db, req.userId, reminder.target_id))) continue;
         const status = await computeStatusFor(reminder.target_id);
         if (status && isFree(status.availability)) {
             await db.runAsync(`UPDATE reminders SET firedAt = CURRENT_TIMESTAMP WHERE id = ?`, [reminder.id]);
