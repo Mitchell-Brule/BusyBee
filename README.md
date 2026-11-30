@@ -1,16 +1,34 @@
 # BusyBee
-A website that shows your friends availability based on their schedules.
-# Friend Availability Engine
 
-Core logic for computing live availability based on:
-- Outlook calendar busy blocks
-- Custom recurring activities
-- User-defined buffers
+See when your friends are actually free — without showing what anyone is doing — and turn that into plans.
 
-Statuses:
-- Available
-- Busy
-- DND (manual override)
+## Run
+```
+cp .env.example .env     # set JWT_SECRET
+npm install
+node index.js            # http://localhost:3000  (web app) ; extension/ = Chrome side panel
+npm test                 # engine, scheduling, API and regression tests (throwaway databases)
+```
+`DB_PATH=/some/file.db node index.js` runs against a different database (use this for experiments:
+the first signup on the main DB adopts the legacy `user-1` profile).
 
-This repo contains logic only.
-Server, OAuth, and UI are added later.
+## Tabs
+- **Contacts** – friend requests (both sides must agree before anyone sees anyone's status), live status of friends, "Plan something", "When are they free?".
+- **Calendar** – import .ics calendars, add one-off events.
+- **Plan** – *Find a time* for any group (daily window applied in everyone's own time zone, tells you who is the bottleneck when nothing fits), *Heatmap* of who's free when (tap a green cell to propose), saved groups, one-off or weekly plans with accept/decline + conflict warnings, `.ics` download, and a public **booking link**.
+- **Week** – your own week as day bars (busy incl. grace periods, free hours per day).
+- **Settings** – account, default grace period, routine (with starter templates).
+
+## Privacy
+Only free/busy leaves your account: the contacts list, find-a-time, heatmap, next-free and the public booking page never include event titles. Booking requests need your approval before anything lands on your calendar, and BusyBee sends no email itself (it offers a pre-written one).
+
+The server listens on your whole network. Only this computer can claim the old local profile or log in to the demo accounts.
+
+## Calendars and time zones
+Imports expand repeating events from 60 days back to 400 days ahead, so re-import now and then. British Columbia stopped changing clocks in November 2026; `tz.js` corrects older Node.js releases until you update Node.
+
+## Code map
+`availability.js` live status · `scheduling.js` busy intervals / common slots / suggestions / overlap grid ·
+`scheduleRoutes.js` find-time, heatmap, week, next-free, groups, plans, .ics · `bookingRoutes.js` booking link ·
+`public/plan.js` Plan + Week UI (copied to `extension/`) · `ics.js` calendar writer ·
+`icsImport.js` calendar reader · `tz.js` time zones · `validate.js` input checks.

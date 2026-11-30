@@ -279,7 +279,10 @@ input[type="range"] { width: 100%; accent-color: var(--gray-900); }
 .block-form { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
 .block-form input, .block-form select { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 0.84em; width: 100%; }
 .two-col { display: flex; gap: 8px; }
-.two-col > div { flex: 1; }
+button.armed { width: auto !important; padding-left: 8px !important; padding-right: 8px !important; color: #b91c1c !important; font-size: 0.75em; white-space: nowrap; }
+.sg-form select { padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 0.85em; background: var(--surface); }
+.two-col > div { flex: 1; min-width: 0; }
+.two-col input, .two-col select { max-width: 100%; }
 .two-col label { font-size: 0.73em; color: var(--text-muted); display: block; margin-bottom: 2px; }
 
 .day-picker { display: flex; gap: 4px; flex-wrap: wrap; }
@@ -356,3 +359,75 @@ body.is-webapp .view {
     body.is-webapp .row, body.is-webapp .block-item { padding-top: 13px; padding-bottom: 13px; }
     body.is-webapp .panel { padding: 18px; }
 }
+
+/* ============================================================ scheduling (Plan / Week) */
+.tab-btn { position: relative; font-size: 0.76em; gap: 4px; min-width: 0; }
+.tab-badge {
+    background: var(--accent); color: #fff; border-radius: 999px; font-size: 0.8em;
+    min-width: 16px; height: 16px; line-height: 16px; padding: 0 4px; text-align: center; font-weight: 700;
+}
+.link-btn { background: none; border: none; color: var(--accent); font-size: 0.78em; font-weight: 600; cursor: pointer; padding: 2px 4px; }
+.link-btn:hover { text-decoration: underline; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.chips-head { display: flex; justify-content: space-between; align-items: center; font-size: 0.73em; color: var(--text-muted); margin-top: 8px; }
+.chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px 4px 4px; border: 1px solid var(--border);
+    border-radius: 999px; font-size: 0.8em; font-weight: 600; cursor: pointer; user-select: none; background: var(--surface);
+}
+.chip:hover { background: var(--gray-100); }
+.chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-hover); }
+.chip.group { padding: 4px 6px 4px 11px; background: var(--gray-100); }
+.chip-x { border: none; background: transparent; color: var(--text-faint); cursor: pointer; font-size: 1.1em; line-height: 1; padding: 0 3px; }
+.chip-x:hover { color: var(--danger); }
+.chip-av { width: 20px; height: 20px; border-radius: 50%; color: #fff; font-size: 0.7em; display: inline-flex; align-items: center; justify-content: center; }
+
+.result-head { font-size: 0.78em; font-weight: 700; margin: 14px 0 6px; color: var(--text-muted); }
+.suggestion { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 9px 10px; margin-bottom: 7px; background: var(--surface); }
+.sg-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.84em; }
+.sg-locals { margin-top: 6px; border-top: 1px dashed var(--border); padding-top: 5px; }
+.sg-local { display: flex; justify-content: space-between; font-size: 0.74em; color: var(--text-muted); padding: 1px 0; }
+.sg-form { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.sg-form input { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 0.85em; }
+.sg-who { font-size: 0.73em; color: var(--text-muted); }
+
+.heat { margin-top: 6px; overflow-x: auto; }
+.heat-row { display: flex; align-items: center; gap: 2px; margin-bottom: 2px; }
+.heat-day { width: 62px; flex-shrink: 0; font-size: 0.7em; color: var(--text-muted); }
+.heat-hours span { flex: 1; text-align: center; font-size: 0.62em; color: var(--text-faint); }
+.heat-hours span:first-child { width: 62px; flex: none; }
+.heat-cell { flex: 1; height: 20px; border-radius: 3px; display: inline-block; min-width: 10px; }
+.heat-cell.all { background: var(--available-dot); cursor: pointer; }
+.heat-cell.most { background: #86efac; }
+.heat-cell.some { background: #fde68a; }
+.heat-cell.none { background: var(--gray-200); }
+.heat-cell.empty { background: transparent; }
+.heat-legend { display: flex; align-items: center; gap: 6px; font-size: 0.68em; color: var(--text-muted); margin-top: 6px; flex-wrap: wrap; }
+.heat-legend .heat-cell { flex: none; width: 12px; height: 12px; min-width: 12px; }
+
+.plan-card { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; margin-top: 8px; background: var(--surface); }
+.plan-card.pending { border-color: var(--accent); background: var(--accent-soft); }
+.plan-title-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 0.88em; }
+.plan-by { font-size: 0.72em; color: var(--text-muted); }
+.plan-when { font-size: 0.8em; margin-top: 2px; }
+.plan-note-text { font-size: 0.76em; color: var(--text-muted); margin-top: 3px; font-style: italic; }
+.plan-conflict { font-size: 0.74em; color: #b45309; margin-top: 4px; font-weight: 600; }
+.resp-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.resp { font-size: 0.68em; padding: 2px 7px; border-radius: 999px; background: var(--gray-100); color: var(--text-muted); }
+.resp.accepted { background: #dcfce7; color: var(--available); }
+.resp.declined { background: var(--danger-soft); color: var(--danger); }
+.plan-actions { margin-top: 8px; display: flex; gap: 6px; }
+
+.week-row, .week-ticks { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
+.week-label { width: 62px; flex-shrink: 0; font-size: 0.7em; color: var(--text-muted); }
+.week-free { width: 50px; flex-shrink: 0; text-align: right; font-size: 0.68em; color: var(--available); font-weight: 600; }
+.week-track { flex: 1; position: relative; height: 24px; background: #ecfdf3; border: 1px solid var(--border); border-radius: 4px; overflow: hidden;
+    background-image: linear-gradient(to right, rgba(0,0,0,0.06) 1px, transparent 1px); background-size: 25% 100%; }
+.week-ticks .week-track { height: 12px; background: none; border: none; overflow: visible; }
+.week-ticks .week-track span { position: absolute; transform: translateX(-50%); font-size: 0.6em; color: var(--text-faint); top: -2px; }
+.week-bar { position: absolute; top: 2px; bottom: 2px; background: var(--busy-dot); opacity: 0.85; border-radius: 3px; overflow: hidden; min-width: 3px; }
+.week-bar span { font-size: 0.6em; color: #fff; padding: 0 3px; white-space: nowrap; line-height: 20px; }
+
+.friend-extra { display: flex; gap: 8px; align-items: center; margin-top: 2px; }
+.friend-extra .link-btn { padding: 0; font-size: 0.72em; }
+.blockers { font-size: 0.78em; color: var(--text-muted); text-align: center; padding: 0 4px 10px; }

@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Book a time · BusyBee</title>
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<style>
+    body { display: flex; justify-content: center; padding: 24px 12px; height: auto; min-height: 100%; }
+    .book { width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); padding: 22px; }
+    .book h1 { font-size: 1.15em; margin: 12px 0 2px; }
+    .day-title { font-size: 0.75em; font-weight: 700; color: var(--text-muted); margin: 14px 0 6px; }
+    .slots { display: flex; flex-wrap: wrap; gap: 6px; }
+    .slot { border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-sm); padding: 7px 11px; font-size: 0.82em; font-weight: 600; cursor: pointer; }
+    .slot:hover { border-color: var(--accent); color: var(--accent); }
+    .slot.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .form { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+    .form input, .form textarea { padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 0.9em; font-family: inherit; }
+    .chosen { font-size: 0.85em; font-weight: 600; }
+    .durs { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+    .foot { margin-top: 18px; font-size: 0.7em; color: var(--text-faint); text-align: center; }
+</style>
+</head>
+<body>
+<div class="book">
+    <div class="brand"><div class="brand-mark">B</div><div class="brand-name">BusyBee</div></div>
+    <h1 id="title">Loading…</h1>
+    <p class="panel-hint" id="sub"></p>
+    <div class="durs" id="durs"></div>
+    <div id="slots"></div>
+    <div id="formBox"></div>
+    <div class="foot">Only free times are shown — nothing else about their calendar.</div>
+</div>
+<script>
+const token = location.pathname.split('/').pop();
+const DAYS_AHEAD = 10;
+let data = null, chosen = null, duration = 30, sending = false;
+
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+const $ = id => document.getElementById(id);
+const myTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const day = iso => new Date(iso).toLocaleDateString('en-US', { timeZone: myTz, weekday: 'long', month: 'short', day: 'numeric' });
+const clock = iso => new Date(iso).toLocaleTimeString('en-US', { timeZone: myTz, hour: 'numeric', minute: '2-digit' });
+
+async function load() {
+    const wanted = duration;
+    let res, j;
+    try {
+        res = await fetch(`/api/public/${token}/slots?duration=${wanted}&days=${DAYS_AHEAD}`);
+        j = await res.json().catch(() => ({}));
+    } catch (_) { res = null; }
+    if (wanted !== duration) return; // a newer choice is already loading
+    if (!res || !res.ok) {
+        const gone = res && res.status === 404;
+        $('title').innerText = gone ? 'Link not active' : "Couldn't load times";
+        $('sub').innerText = gone ? (j.error || '') : res && res.status === 429 ? 'Too many tries — wait a minute, then reload the page.' : 'Check your connection, then reload the page.';
+        $('durs').innerHTML = ''; $('slots').innerHTML = '';
+        return;
+    }
+    data = j;
+    document.title = `Book time with ${j.name} · BusyBee`;
+    $('title').innerText = `Book time with ${j.name}`;
+    $('sub').innerText = j.timezone === myTz ? `Times shown in your time zone (${myTz}).`
+        : `Times shown in your time zone (${myTz}). ${j.name} is in ${j.timezone}.`;
+    render();
+}
+
+// Redraws from what's already loaded, so picking a time costs no new request.
+function render() {
+    if (!data) return;
+    $('durs').innerHTML = data.durations.map(d => `<button class="slot ${d === duration ? 'on' : ''}" data-dur="${d}">${d} min</button>`).join('');
+    const byDay = new Map();
+    data.slots.forEach(s => { const k = day(s.startISO); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(s); });
+    $('slots').innerHTML = byDay.size
+        ? [...byDay].map(([k, list]) => `<div class="day-title">${esc(k)}</div><div class="slots">${list.map(s => `<button class="slot ${chosen === s.startISO ? 'on' : ''}" data-start="${esc(s.startISO)}">${esc(clock(s.startISO))}</button>`).join('')}</div>`).join('')
+        : `<div class="empty-state">No free times in the next ${DAYS_AHEAD} days.</div>`;
+}
+
+// The form is built once; switching times keeps whatever was typed.
+function showForm() {
+    const box = $('formBox');
+    if (!$('fSend')) {
+        if (!chosen) { box.innerHTML = ''; return; }
+        box.innerHTML = `<form class="form" id="fForm" novalidate>
+            <div class="chosen" id="fChosen"></div>
+            <input id="fName" placeholder="Your name" maxlength="60" autocomplete="name">
+            <input id="fEmail" type="email" placeholder="Your email (so they can reply)" maxlength="120" autocomplete="email">
+            <textarea id="fNote" rows="2" placeholder="Anything they should know? (optional)" maxlength="300"></textarea>
+            <button type="submit" class="btn-primary" id="fSend">Request this time</button>
+            <div class="inline-msg" id="fMsg" hidden></div>
+        </form>`;
+        $('fForm').addEventListener('submit', e => { e.preventDefault(); send(); });
+    }
+    $('fChosen').innerText = chosen ? `${day(chosen)} · ${clock(chosen)} (${duration} min)` : 'Pick a time above.';
+    $('fSend').disabled = !chosen || sending;
+}
+
+function say(text, ok) {
+    const msg = $('fMsg');
+    msg.hidden = false;
+    msg.className = 'inline-msg ' + (ok ? 'success' : 'error');
+    msg.innerText = text;
+    msg.scrollIntoView({ block: 'nearest' });
+}
+
+async function send() {
+    if (sending || !chosen) return;
+    sending = true; $('fSend').disabled = true;
+    let res = null, j = {};
+    try {
+        res = await fetch(`/api/public/${token}/request`, {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: $('fName').value, email: $('fEmail').value, note: $('fNote').value, startISO: chosen, durationMin: duration })
+        });
+        j = await res.json().catch(() => ({}));
+    } catch (_) { /* handled below */ }
+    sending = false;
+    const ok = !!res && res.ok;
+    if (ok || (res && res.status === 409)) chosen = null;
+    showForm();
+    say(ok ? j.message : !res ? "Couldn't reach the server. Try again."
+        : res.status === 429 && !j.error ? 'Too many requests — try again later.' : (j.error || 'Something went wrong.'), ok);
+    if (ok || (res && res.status === 409)) load();
+}
+
+document.addEventListener('click', e => {
+    const d = e.target.closest('[data-dur]'), s = e.target.closest('[data-start]');
+    if (d) {
+        duration = Number(d.dataset.dur); chosen = null;
+        if ($('fSend')) { showForm(); $('fMsg').hidden = true; }
+        load();
+    }
+    if (s) {
+        chosen = s.dataset.start;
+        render(); showForm(); $('fMsg').hidden = true;
+        // The form sits below days of slots; bring it into view.
+        $('fForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+});
+load();
+</script>
+</body>
+</html>

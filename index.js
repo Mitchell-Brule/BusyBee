@@ -1,12 +1,15 @@
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 const express = require('express');
 const cors = require('cors');
-const path = require('path');
 const crypto = require('crypto');
 const multer = require('multer');
-const ical = require('node-ical');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
+const rateLimit = require('express-rate-limit');
+const { isValidTimeZone, effectiveZone } = require('./tz');
+const { parseCalendar } = require('./icsImport');
+const { cleanText, isEmail, parseDate } = require('./validate');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -16,21 +19,28 @@ if (!JWT_SECRET) {
     process.exit(1);
 }
 
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
 
 // Extension pages call this API cross-origin (chrome-extension://... ->
-// http://localhost:3000). Auth is a bearer token in the Authorization
-// header, not a cookie, so a permissive CORS policy carries no
-// credential-leak risk.
-app.use(cors());
-app.use(express.json());
-app.use(express.static('public'));
+// http://localhost:3000); the web app is same-origin. No other website open in
+// the browser gets to talk to this server.
+app.use(cors({ origin: (origin, done) => done(null, !origin || /^(chrome|moz)-extension:\/\//.test(origin)) }));
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer'); // booking tokens live in URLs
+    next();
+});
+app.use(express.json({ limit: '100kb' }));
+app.use(express.static(path.join(__dirname, 'public')));
 
 const { computeStatus } = require('./availability');
 const { User, OutlookBusyBlock, CustomBlock } = require('./models');
 const db = require('./db');
+const { areFriends, mutualFriendIds } = require('./friends');
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DAY_CODES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const BLOCK_TYPES = ['work', 'meal', 'sleep', 'activity', 'commute', 'custom'];
+const MAX_BUFFER_MIN = 720;
 
 // Phone numbers arrive in every format under the sun (spaces, dashes,
 // parens, +country code or not). Store them digit-only (keeping a leading
@@ -68,20 +78,21 @@ function requireAuth(req, res, next) {
 function asyncRoute(handler) {
     return (req, res) => handler(req, res).catch(err => {
         console.error(err);
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong on the server.' });
     });
 }
 
 // Builds a fully-populated User model (recurring blocks + imported events)
 // for the given id and runs it through the availability engine.
-async function computeStatusFor(userId) {
+async function loadUserModel(userId) {
     const userRow = await db.getAsync(`SELECT * FROM users WHERE id = ?`, [userId]);
     if (!userRow) return null;
 
     const user = new User({
         id: userRow.id,
         name: userRow.name,
-        timezone: userRow.timezone,
+        // One account with a bad zone must not break everyone's friend list.
+        timezone: isValidTimeZone(userRow.timezone) ? userRow.timezone : 'UTC',
         bufferBefore: userRow.bufferBefore,
         bufferAfter: userRow.bufferAfter,
         manualOverride: userRow.manualOverride
@@ -106,17 +117,28 @@ async function computeStatusFor(userId) {
         endISO: row.endISO
     }));
 
+    return { user, userRow };
+}
+
+// forSelf: only the owner may see WHY they are busy (event titles, routine
+// labels). Everyone else gets free/busy and the time it ends.
+async function computeStatusFor(userId, { forSelf = false } = {}) {
+    const loaded = await loadUserModel(userId);
+    if (!loaded) return null;
+    const { user, userRow } = loaded;
+
     const availability = computeStatus(user, new Date());
+    if (!forSelf) availability.reason = null;
 
     return {
         id: userRow.id,
         name: userRow.name,
-        timezone: userRow.timezone,
+        timezone: user.timezone,
         bufferBefore: userRow.bufferBefore,
         bufferAfter: userRow.bufferAfter,
         phone: userRow.phone || null,
         dnd: userRow.manualOverride === 'DND',
-        localTime: new Date().toLocaleTimeString('en-US', { timeZone: userRow.timezone, hour: '2-digit', minute: '2-digit' }),
+        localTime: new Date().toLocaleTimeString('en-US', { timeZone: effectiveZone(user.timezone, Date.now()), hour: '2-digit', minute: '2-digit' }),
         availability
     };
 }
@@ -138,52 +160,79 @@ app.get('/api/status', (req, res) => {
 });
 
 // --- Accounts ------------------------------------------------------------
+// Slows down password guessing; successful logins don't count against it.
+const loginLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, max: 20, skipSuccessfulRequests: true,
+    standardHeaders: true, legacyHeaders: false,
+    message: { error: 'Too many failed attempts. Wait 15 minutes and try again.' }
+});
+const signupsInProgress = new Set();
+// The server listens on the whole network (so a phone can reach it). Two
+// things are only for whoever is sitting at this computer: claiming the
+// original local profile, and the demo accounts with their published password.
+const LOCAL_ONLY_IDS = ['user-2', 'user-3', 'user-4'];
+const isThisComputer = (req) => /^(::1|127\.|::ffff:127\.)/.test(req.socket.remoteAddress || '');
+
 app.post('/api/auth/signup', asyncRoute(async (req, res) => {
-    const { email, password, name, timezone } = req.body;
+    const { password, timezone } = req.body;
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const name = cleanText(req.body.name, 60);
 
-    if (!email || !EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email.' });
-    if (!password || password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
-    if (!name || !name.trim()) return res.status(400).json({ error: 'Name is required.' });
-    if (!timezone) return res.status(400).json({ error: 'Timezone is required.' });
+    if (!isEmail(email)) return res.status(400).json({ error: 'Enter a valid email.' });
+    if (typeof password !== 'string' || password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    if (Buffer.byteLength(password) > 72) return res.status(400).json({ error: 'Password is too long (72 characters max).' });
+    if (!name) return res.status(400).json({ error: 'Name is required.' });
+    if (!isValidTimeZone(timezone)) return res.status(400).json({ error: 'Pick a valid timezone.' });
 
-    const normalizedEmail = email.trim().toLowerCase();
-    const existing = await db.getAsync(`SELECT id FROM users WHERE lower(email) = ?`, [normalizedEmail]);
-    if (existing) return res.status(409).json({ error: 'An account with that email already exists.' });
+    const taken = { error: 'An account with that email already exists.' };
+    if (signupsInProgress.has(email)) return res.status(409).json(taken);
+    signupsInProgress.add(email);
+    try {
+        const existing = await db.getAsync(`SELECT id FROM users WHERE lower(email) = ?`, [email]);
+        if (existing) return res.status(409).json(taken);
 
-    const passwordHash = bcrypt.hashSync(password, 10);
+        const passwordHash = bcrypt.hashSync(password, 10);
 
-    // The app used to have one implicit local profile ("user-1") holding
-    // real calendar/routine data, before accounts existed. The first real
-    // signup adopts that row in place instead of orphaning its data.
-    const legacy = await db.getAsync(`SELECT id FROM users WHERE id = 'user-1' AND email IS NULL`);
+        // The app used to have one implicit local profile ("user-1") holding
+        // real calendar/routine data, before accounts existed. The first real
+        // signup adopts that row in place instead of orphaning its data.
+        const legacy = isThisComputer(req) && await db.getAsync(`SELECT id FROM users WHERE id = 'user-1' AND email IS NULL`);
 
-    let userId;
-    if (legacy) {
-        userId = 'user-1';
-        await db.runAsync(`UPDATE users SET name = ?, email = ?, passwordHash = ?, timezone = ? WHERE id = ?`,
-            [name.trim(), normalizedEmail, passwordHash, timezone, userId]);
-    } else {
-        userId = crypto.randomUUID();
-        // Default grace period: no buffer before (you're free the instant
-        // something starts), 30 minutes after - the "give me half an hour
-        // after this ends before I'm really free" default.
-        await db.runAsync(`INSERT INTO users (id, name, email, passwordHash, timezone, bufferBefore, bufferAfter) VALUES (?, ?, ?, ?, ?, 15, 30)`,
-            [userId, name.trim(), normalizedEmail, passwordHash, timezone]);
+        let userId = null;
+        if (legacy) {
+            // "AND email IS NULL": only one of two simultaneous signups wins.
+            const claim = await db.runAsync(`UPDATE users SET name = ?, email = ?, passwordHash = ?, timezone = ? WHERE id = 'user-1' AND email IS NULL`,
+                [name, email, passwordHash, timezone]);
+            if (claim.changes) userId = 'user-1';
+        }
+        if (!userId) {
+            userId = crypto.randomUUID();
+            // Default grace period: 15 minutes before, 30 minutes after - the
+            // "give me half an hour after this ends before I'm really free".
+            await db.runAsync(`INSERT INTO users (id, name, email, passwordHash, timezone, bufferBefore, bufferAfter) VALUES (?, ?, ?, ?, ?, 15, 30)`,
+                [userId, name, email, passwordHash, timezone]);
+        }
+
+        res.json({ token: signToken(userId), user: { id: userId, name, email, timezone, phone: null } });
+    } finally {
+        signupsInProgress.delete(email);
     }
-
-    res.json({ token: signToken(userId), user: { id: userId, name: name.trim(), email: normalizedEmail, timezone } });
 }));
 
-app.post('/api/auth/login', asyncRoute(async (req, res) => {
+app.post('/api/auth/login', loginLimiter, asyncRoute(async (req, res) => {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ error: 'Email and password are required.' });
 
     const row = await db.getAsync(`SELECT * FROM users WHERE lower(email) = ?`, [String(email).trim().toLowerCase()]);
-    if (!row || !row.passwordHash || !bcrypt.compareSync(password, row.passwordHash)) {
+    if (!row || !row.passwordHash || !bcrypt.compareSync(String(password), row.passwordHash)) {
         return res.status(401).json({ error: 'Incorrect email or password.' });
     }
+    if (LOCAL_ONLY_IDS.includes(row.id) && password === 'busybee123' && !isThisComputer(req)) {
+        return res.status(403).json({ error: 'Demo accounts only work on the computer running BusyBee.' });
+    }
 
-    res.json({ token: signToken(row.id), user: { id: row.id, name: row.name, email: row.email, timezone: row.timezone } });
+    // phone included: Settings is filled from this, and saving it re-sends it.
+    res.json({ token: signToken(row.id), user: { id: row.id, name: row.name, email: row.email, timezone: row.timezone, phone: row.phone || null } });
 }));
 
 app.get('/api/auth/me', requireAuth, asyncRoute(async (req, res) => {
@@ -194,15 +243,21 @@ app.get('/api/auth/me', requireAuth, asyncRoute(async (req, res) => {
 
 app.patch('/api/account', requireAuth, asyncRoute(async (req, res) => {
     const { name, timezone, phone } = req.body;
-    if (name != null && !name.trim()) return res.status(400).json({ error: 'Name cannot be empty.' });
-
     const fields = [];
     const values = [];
-    if (name != null) { fields.push('name = ?'); values.push(name.trim()); }
-    if (timezone != null) { fields.push('timezone = ?'); values.push(timezone); }
+    if (name != null) {
+        const clean = cleanText(name, 60);
+        if (!clean) return res.status(400).json({ error: 'Name cannot be empty.' });
+        fields.push('name = ?'); values.push(clean);
+    }
+    if (timezone != null) {
+        if (!isValidTimeZone(timezone)) return res.status(400).json({ error: 'Pick a valid timezone.' });
+        fields.push('timezone = ?'); values.push(timezone);
+    }
     if (phone != null) {
-        if (phone.trim() && !normalizePhone(phone)) return res.status(400).json({ error: "That doesn't look like a valid phone number." });
-        fields.push('phone = ?'); values.push(normalizePhone(phone));
+        const text = String(phone).trim();
+        if (text.length > 30 || (text && !normalizePhone(text))) return res.status(400).json({ error: "That doesn't look like a valid phone number." });
+        fields.push('phone = ?'); values.push(normalizePhone(text));
     }
     if (!fields.length) return res.status(400).json({ error: 'Nothing to update.' });
 
@@ -213,7 +268,7 @@ app.patch('/api/account', requireAuth, asyncRoute(async (req, res) => {
 
 // --- My presence -------------------------------------------------------
 app.get('/api/me/status', requireAuth, asyncRoute(async (req, res) => {
-    const status = await computeStatusFor(req.userId);
+    const status = await computeStatusFor(req.userId, { forSelf: true });
     if (!status) return res.status(404).json({ error: 'User not found.' });
     res.json(status);
 }));
@@ -229,8 +284,8 @@ app.post('/api/update-buffers', requireAuth, asyncRoute(async (req, res) => {
     const bufferBefore = Number(req.body.bufferBefore);
     const bufferAfter = Number(req.body.bufferAfter);
 
-    if (!Number.isFinite(bufferBefore) || !Number.isFinite(bufferAfter) || bufferBefore < 0 || bufferAfter < 0) {
-        return res.status(400).json({ error: 'bufferBefore and bufferAfter must be non-negative numbers.' });
+    if (![bufferBefore, bufferAfter].every(n => Number.isInteger(n) && n >= 0 && n <= MAX_BUFFER_MIN)) {
+        return res.status(400).json({ error: `Grace periods must be whole minutes between 0 and ${MAX_BUFFER_MIN}.` });
     }
 
     const result = await db.runAsync(`UPDATE users SET bufferBefore = ?, bufferAfter = ? WHERE id = ?`, [bufferBefore, bufferAfter, req.userId]);
@@ -257,21 +312,33 @@ app.get('/api/blocks', requireAuth, asyncRoute(async (req, res) => {
 }));
 
 app.post('/api/blocks', requireAuth, asyncRoute(async (req, res) => {
-    const { type, label, startMinutes, endMinutes, days, bufferBeforeMinutes, bufferAfterMinutes } = req.body;
+    const { startMinutes, endMinutes, days, bufferBeforeMinutes, bufferAfterMinutes } = req.body;
+    const label = cleanText(req.body.label, 60);
+    const type = BLOCK_TYPES.includes(req.body.type) ? req.body.type : 'custom';
 
-    if (typeof label !== 'string' || !label.trim()) return res.status(400).json({ error: 'label is required.' });
+    if (!label) return res.status(400).json({ error: 'label is required.' });
     if (!Array.isArray(days) || days.length === 0) return res.status(400).json({ error: 'Pick at least one day.' });
-    const start = Number(startMinutes), end = Number(endMinutes);
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= 1440 || end < 0 || end > 1440) {
-        return res.status(400).json({ error: 'startMinutes/endMinutes must be within a single day (0-1440).' });
+    if (!days.every(d => DAY_CODES.includes(d))) return res.status(400).json({ error: 'Unknown day name.' });
+    // null/'' must not silently become midnight (an empty time box in the form).
+    const minute = (v) => (v === null || v === '' || v === undefined ? NaN : Number(v));
+    const start = minute(startMinutes), end = minute(endMinutes);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= 1440 || end < 0 || end > 1440) {
+        return res.status(400).json({ error: 'Set both a start and an end time.' });
+    }
+    if (start === end) return res.status(400).json({ error: 'Start and end time cannot be the same.' });
+
+    const grace = (v) => (v === '' || v == null ? null : Number(v));
+    const before = grace(bufferBeforeMinutes), after = grace(bufferAfterMinutes);
+    if (![before, after].every(n => n === null || (Number.isInteger(n) && n >= 0 && n <= MAX_BUFFER_MIN))) {
+        return res.status(400).json({ error: `Grace periods must be whole minutes between 0 and ${MAX_BUFFER_MIN}.` });
     }
 
-    const before = bufferBeforeMinutes === '' || bufferBeforeMinutes == null ? null : Number(bufferBeforeMinutes);
-    const after = bufferAfterMinutes === '' || bufferAfterMinutes == null ? null : Number(bufferAfterMinutes);
+    const count = await db.getAsync(`SELECT COUNT(*) AS n FROM custom_blocks WHERE user_id = ?`, [req.userId]);
+    if (count.n >= 100) return res.status(400).json({ error: 'You have 100 routine blocks - delete some first.' });
 
     const result = await db.runAsync(
         `INSERT INTO custom_blocks (user_id, type, label, startMinutes, endMinutes, days, bufferBeforeMinutes, bufferAfterMinutes, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-        [req.userId, type || 'custom', label.trim(), start, end, JSON.stringify(days), before, after]
+        [req.userId, type, label, start, end, JSON.stringify([...new Set(days)]), before, after]
     );
     res.json({ id: result.lastID, message: 'Block added.' });
 }));
@@ -294,8 +361,8 @@ app.delete('/api/blocks/:id', requireAuth, asyncRoute(async (req, res) => {
 
 // --- Friends / contacts --------------------------------------------------
 app.get('/api/friends', requireAuth, asyncRoute(async (req, res) => {
-    const rows = await db.allAsync(`SELECT friend_id FROM friends WHERE user_id = ?`, [req.userId]);
-    const friends = await Promise.all(rows.map(r => computeStatusFor(r.friend_id)));
+    const ids = await mutualFriendIds(db, req.userId);
+    const friends = await Promise.all(ids.map(id => computeStatusFor(id)));
     res.json({ friends: friends.filter(Boolean) });
 }));
 
@@ -306,7 +373,7 @@ app.post('/api/friends', requireAuth, asyncRoute(async (req, res) => {
     if (!query) return res.status(400).json({ error: 'Enter an email or phone number.' });
 
     let target;
-    if (EMAIL_RE.test(query)) {
+    if (isEmail(query)) {
         target = await db.getAsync(`SELECT id, name FROM users WHERE lower(email) = ?`, [query.toLowerCase()]);
     } else {
         const key = phoneMatchKey(query);
@@ -320,17 +387,61 @@ app.post('/api/friends', requireAuth, asyncRoute(async (req, res) => {
     try {
         await db.runAsync(`INSERT INTO friends (user_id, friend_id) VALUES (?, ?)`, [req.userId, target.id]);
     } catch (err) {
-        if (/UNIQUE/.test(err.message)) return res.status(409).json({ error: 'Already in your contacts.' });
-        throw err;
+        if (!/UNIQUE/.test(err.message)) throw err;
+        const connected = await areFriends(db, req.userId, target.id);
+        return res.status(409).json({ error: connected ? 'Already in your contacts.' : `You already sent ${target.name} a request - waiting for them to accept.` });
     }
-    res.json({ message: `${target.name} added! 🐝` });
+    const mutual = await areFriends(db, req.userId, target.id);
+    res.json({
+        pending: !mutual,
+        message: mutual ? `${target.name} added! 🐝` : `Request sent to ${target.name}. They'll show up once they accept.`
+    });
+}));
+
+// Friend requests: someone added you but you have not added them back.
+app.get('/api/friends/requests', requireAuth, asyncRoute(async (req, res) => {
+    const incoming = await db.allAsync(
+        `SELECT u.id, u.name, u.email FROM friends f JOIN users u ON u.id = f.user_id
+         WHERE f.friend_id = ? AND NOT EXISTS (SELECT 1 FROM friends r WHERE r.user_id = f.friend_id AND r.friend_id = f.user_id)`,
+        [req.userId]);
+    const outgoing = await db.allAsync(
+        `SELECT u.id, u.name FROM friends f JOIN users u ON u.id = f.friend_id
+         WHERE f.user_id = ? AND NOT EXISTS (SELECT 1 FROM friends r WHERE r.user_id = f.friend_id AND r.friend_id = f.user_id)`,
+        [req.userId]);
+    res.json({ incoming, outgoing });
+}));
+
+app.post('/api/friends/requests/:id/accept', requireAuth, asyncRoute(async (req, res) => {
+    const pending = await db.getAsync(`SELECT 1 FROM friends WHERE user_id = ? AND friend_id = ?`, [req.params.id, req.userId]);
+    if (!pending) return res.status(404).json({ error: 'No request from that person.' });
+    await db.runAsync(`INSERT OR IGNORE INTO friends (user_id, friend_id) VALUES (?, ?)`, [req.userId, req.params.id]);
+    res.json({ message: 'Connected! 🐝' });
+}));
+
+app.delete('/api/friends/requests/:id', requireAuth, asyncRoute(async (req, res) => {
+    await db.runAsync(`DELETE FROM friends WHERE user_id = ? AND friend_id = ?`, [req.params.id, req.userId]);
+    res.json({ message: 'Request ignored.' });
 }));
 
 app.delete('/api/friends/:friendId', requireAuth, asyncRoute(async (req, res) => {
+    // Unfriending (or cancelling a request) removes both directions.
     const result = await db.runAsync(`DELETE FROM friends WHERE user_id = ? AND friend_id = ?`, [req.userId, req.params.friendId]);
+    await db.runAsync(`DELETE FROM friends WHERE user_id = ? AND friend_id = ?`, [req.params.friendId, req.userId]);
+    await db.runAsync(`DELETE FROM reminders WHERE (user_id = ? AND target_id = ?) OR (user_id = ? AND target_id = ?)`, [req.userId, req.params.friendId, req.params.friendId, req.userId]);
+    await severSharedData(req.userId, req.params.friendId);
+    await severSharedData(req.params.friendId, req.userId);
     if (result.changes === 0) return res.status(404).json({ error: 'Not in your contacts.' });
     res.json({ message: 'Removed.' });
 }));
+
+// After unfriending, neither side keeps the other in saved groups or in plans
+// (and the plan disappears from the removed person's calendar).
+async function severSharedData(owner, other) {
+    await db.runAsync(`DELETE FROM group_members WHERE friend_id = ? AND group_id IN (SELECT id FROM groups WHERE user_id = ?)`, [other, owner]);
+    const theirs = `SELECT id FROM plans WHERE creator_id = ?`;
+    await db.runAsync(`DELETE FROM imported_events WHERE user_id = ? AND source IN (SELECT 'plan:' || id FROM plans WHERE creator_id = ?)`, [other, owner]);
+    await db.runAsync(`DELETE FROM plan_invites WHERE user_id = ? AND plan_id IN (${theirs})`, [other, owner]);
+}
 
 // Very small vCard (.vcf) reader - the export format every major contacts
 // system (Google Contacts, iCloud, Android, Outlook) produces. Handles
@@ -349,7 +460,8 @@ function parseVCard(text) {
 
         const idx = line.indexOf(':');
         if (idx === -1) continue;
-        const key = line.slice(0, idx);
+        // iCloud and others prefix properties with a group: "item1.EMAIL".
+        const key = line.slice(0, idx).replace(/^[A-Za-z0-9-]+\./, '');
         const value = line.slice(idx + 1).trim();
 
         if (/^FN/i.test(key) && value) current.name = value;
@@ -400,13 +512,15 @@ app.post('/api/contacts/import', requireAuth, upload.single('contacts'), asyncRo
     let matchedContactCount = 0;
 
     for (const c of contacts) {
-        const account = c.emails.map(e => emailToAccount.get(e)).find(Boolean)
-            || c.phoneKeys.map(k => phoneToAccount.get(k)).find(Boolean);
+        const email = c.emails.find(e => emailToAccount.has(e));
+        const phoneKey = email ? null : c.phoneKeys.find(k => phoneToAccount.has(k));
+        const account = email ? emailToAccount.get(email) : phoneToAccount.get(phoneKey);
         if (!account) continue;
         matchedContactCount++;
         if (seenAccountIds.has(account.id)) continue;
         seenAccountIds.add(account.id);
-        matched.push({ id: account.id, name: account.name, email: account.email, alreadyFriend: existingFriends.has(account.id) });
+        // "contact" is what matched, taken from the uploaded file itself.
+        matched.push({ id: account.id, name: account.name, contact: email || phoneKey, alreadyFriend: existingFriends.has(account.id) });
     }
 
     res.json({ matched, unmatchedCount: contacts.length - matchedContactCount, totalParsed: contacts.length });
@@ -422,7 +536,7 @@ app.post('/api/reminders', requireAuth, asyncRoute(async (req, res) => {
     const targetId = req.body.targetId;
     if (!targetId) return res.status(400).json({ error: 'targetId is required.' });
 
-    const isFriend = await db.getAsync(`SELECT id FROM friends WHERE user_id = ? AND friend_id = ?`, [req.userId, targetId]);
+    const isFriend = await areFriends(db, req.userId, targetId);
     if (!isFriend) return res.status(404).json({ error: 'Not in your contacts.' });
 
     // Re-arming a reminder that already fired (or already exists) just
@@ -467,39 +581,35 @@ app.get('/api/reminders/check', requireAuth, asyncRoute(async (req, res) => {
 app.post('/api/upload-ics', requireAuth, upload.single('calendar'), asyncRoute(async (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
-    const source = (req.body.source || req.file.originalname.replace(/\.ics$/i, '') || 'Calendar').trim().slice(0, 60);
+    let source = cleanText(req.body.source || req.file.originalname.replace(/\.ics$/i, ''), 60) || 'Calendar';
+    // These names belong to BusyBee's own entries; an upload must not replace them.
+    if (/^(manual$|plan:|booking:)/i.test(source)) source = ('Calendar ' + source.replace(/:/g, ' ')).slice(0, 60);
 
-    const icsData = req.file.buffer.toString();
-    let events;
+    const me = await loadUserModel(req.userId);
+    if (!me) return res.status(404).json({ error: 'User not found.' });
+
+    let parsed;
     try {
-        events = ical.parseICS(icsData);
+        parsed = parseCalendar(req.file.buffer.toString('utf8'), me.user.timezone);
     } catch (error) {
-        return res.status(500).json({ error: 'Failed to parse calendar file: ' + error.message });
+        console.error('Calendar parse failed:', error.message);
+        parsed = null;
     }
-
-    const eventsToInsert = [];
-    for (const k in events) {
-        const ev = events[k];
-        if (ev.type === 'VEVENT' && ev.start && ev.end) {
-            eventsToInsert.push({
-                summary: ev.summary || 'Busy Slot',
-                startISO: new Date(ev.start).toISOString(),
-                endISO: new Date(ev.end).toISOString()
-            });
-        }
-    }
+    // A broken file must not wipe the copy imported earlier.
+    if (!parsed) return res.status(400).json({ error: "Couldn't read that as a calendar (.ics) file. Nothing was changed." });
 
     await db.runAsync(`DELETE FROM imported_events WHERE user_id = ? AND source = ?`, [req.userId, source]);
 
-    if (eventsToInsert.length === 0) {
-        return res.json({ message: `"${source}" uploaded, but no events were found in it.` });
+    if (parsed.events.length === 0) {
+        return res.json({ message: `"${source}" uploaded, but no busy events were found in it.` });
     }
 
     const stmt = db.prepare(`INSERT INTO imported_events (user_id, summary, startISO, endISO, source) VALUES (?, ?, ?, ?, ?)`);
-    eventsToInsert.forEach(ev => stmt.run(req.userId, ev.summary, ev.startISO, ev.endISO, source));
-    stmt.finalize();
+    parsed.events.forEach(ev => stmt.run(req.userId, ev.summary, ev.startISO, ev.endISO, source));
+    await new Promise((resolve, reject) => stmt.finalize(err => err ? reject(err) : resolve()));
 
-    res.json({ message: `Imported ${eventsToInsert.length} events from "${source}".` });
+    const note = parsed.truncated ? ' Some entries could not be read or were too large to include.' : '';
+    res.json({ message: `Imported ${parsed.events.length} events from "${source}".${note}` });
 }));
 
 app.get('/api/my-events', requireAuth, (req, res) => {
@@ -514,13 +624,16 @@ app.get('/api/my-events', requireAuth, (req, res) => {
 // individually-removable layers.
 app.get('/api/calendar-sources', requireAuth, asyncRoute(async (req, res) => {
     const rows = await db.allAsync(
-        `SELECT source, COUNT(*) as count FROM imported_events WHERE user_id = ? GROUP BY source ORDER BY source ASC`,
+        // Plans and bookings are managed on the Plan tab, not as calendars.
+        `SELECT source, COUNT(*) as count FROM imported_events
+         WHERE user_id = ? AND source NOT LIKE 'plan:%' AND source NOT LIKE 'booking:%' GROUP BY source ORDER BY source ASC`,
         [req.userId]
     );
     res.json({ sources: rows });
 }));
 
 app.delete('/api/calendar-sources/:source', requireAuth, asyncRoute(async (req, res) => {
+    if (/^(plan|booking):/i.test(req.params.source)) return res.status(400).json({ error: 'Manage plans and bookings from the Plan tab.' });
     const result = await db.runAsync(`DELETE FROM imported_events WHERE user_id = ? AND source = ?`, [req.userId, req.params.source]);
     if (result.changes === 0) return res.status(404).json({ error: 'No events from that source.' });
     res.json({ message: 'Removed.' });
@@ -528,14 +641,15 @@ app.delete('/api/calendar-sources/:source', requireAuth, asyncRoute(async (req, 
 
 // One-off manual events - "add your own" alongside uploaded calendars.
 app.post('/api/events', requireAuth, asyncRoute(async (req, res) => {
-    const { summary, startISO, endISO } = req.body;
-    if (!summary || !summary.trim()) return res.status(400).json({ error: 'A title is required.' });
-    const start = new Date(startISO), end = new Date(endISO);
-    if (isNaN(start) || isNaN(end) || end <= start) return res.status(400).json({ error: 'Invalid start/end time.' });
+    const summary = cleanText(req.body.summary, 200);
+    if (!summary) return res.status(400).json({ error: 'A title is required.' });
+    const start = parseDate(req.body.startISO), end = parseDate(req.body.endISO);
+    if (!start || !end || end <= start) return res.status(400).json({ error: 'The end must be after the start.' });
+    if (end - start > 366 * 86400000) return res.status(400).json({ error: 'An event can be at most a year long.' });
 
     const result = await db.runAsync(
         `INSERT INTO imported_events (user_id, summary, startISO, endISO, source) VALUES (?, ?, ?, ?, 'manual')`,
-        [req.userId, summary.trim(), start.toISOString(), end.toISOString()]
+        [req.userId, summary, start.toISOString(), end.toISOString()]
     );
     res.json({ id: result.lastID, message: 'Event added.' });
 }));
@@ -546,9 +660,12 @@ app.delete('/api/events/:id', requireAuth, asyncRoute(async (req, res) => {
     res.json({ message: 'Deleted.' });
 }));
 
+require('./scheduleRoutes')(app, { db, requireAuth, asyncRoute, loadUserModel });
+require('./bookingRoutes')(app, { db, requireAuth, asyncRoute, loadUserModel });
+
 // --- Dev helper ------------------------------------------------------------
 app.get('/api/test-engine', requireAuth, asyncRoute(async (req, res) => {
-    const status = await computeStatusFor(req.userId);
+    const status = await computeStatusFor(req.userId, { forSelf: true });
     if (!status) return res.status(404).json({ error: 'User not found' });
     res.json({
         user: status.name,
@@ -558,6 +675,17 @@ app.get('/api/test-engine', requireAuth, asyncRoute(async (req, res) => {
         source: 'SQLite Database 📦'
     });
 }));
+
+// Bad JSON, oversized uploads and the like: a short JSON error, never a
+// stack trace.
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : (err.status || (err.code && String(err.code).startsWith('LIMIT_') ? 400 : 500));
+    if (status >= 500) console.error(err);
+    res.status(status).json({
+        error: status === 413 ? 'That file or request is too large (5 MB max).' : status < 500 ? 'The request could not be read.' : 'Something went wrong on the server.'
+    });
+});
 
 app.listen(PORT, () => {
     console.log(`🐝 BusyBee server running on port ${PORT}`);

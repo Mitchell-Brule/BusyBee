@@ -39,8 +39,8 @@ async function checkReminders() {
         chrome.notifications.create({
             type: 'basic',
             iconUrl: 'icons/icon128.png',
-            title: `${r.name} is free`,
-            message: `Now showing: ${r.status}`
+            title: r.status === 'Available Soon' ? `${r.name} is free in a few minutes` : `${r.name} is free now`,
+            message: 'You asked BusyBee to remind you.'
         });
     });
 }

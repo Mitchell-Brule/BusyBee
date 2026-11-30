@@ -4,7 +4,7 @@ const bcrypt = require('bcryptjs');
 const path = require('path');
 
 // This will create a local file named 'busybee.db' in your folder
-const dbPath = path.resolve(__dirname, 'busybee.db');
+const dbPath = process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.resolve(__dirname, 'busybee.db');
 
 const db = new sqlite3.Database(dbPath, (err) => {
     if (err) {
@@ -109,6 +109,70 @@ db.serialize(() => {
     FOREIGN KEY(user_id) REFERENCES users(id),
     FOREIGN KEY(target_id) REFERENCES users(id)
   )`);
+
+    // --- Scheduling tools --------------------------------------------------
+    // Saved groups ("Climbing crew") so a find-a-time can be one tap.
+    db.run(`CREATE TABLE IF NOT EXISTS groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT,
+    name TEXT,
+    UNIQUE(user_id, name)
+  )`);
+    db.run(`CREATE TABLE IF NOT EXISTS group_members (
+    group_id INTEGER,
+    friend_id TEXT,
+    PRIMARY KEY(group_id, friend_id)
+  )`);
+
+    // A plan is a proposed hangout: creator picks a time, invitees accept or
+    // decline. Accepting drops the plan on the invitee's calendar (and the
+    // creator's) as an imported_events row with source 'plan:<id>', so it
+    // shows up in availability like any other busy block.
+    db.run(`CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    creator_id TEXT,
+    title TEXT,
+    startISO TEXT,
+    endISO TEXT,
+    note TEXT,
+    status TEXT DEFAULT 'open',
+    createdAt TEXT DEFAULT CURRENT_TIMESTAMP
+  )`);
+    // Weekly plans: one row per date, tied together by the first row's id.
+    addColumnIfMissing('plans', 'series_id INTEGER');
+    db.run(`CREATE TABLE IF NOT EXISTS plan_invites (
+    plan_id INTEGER,
+    user_id TEXT,
+    response TEXT DEFAULT 'pending',
+    PRIMARY KEY(plan_id, user_id)
+  )`);
+
+    // --- Booking link -------------------------------------------------------
+    // A public, no-account page (/book/<token>) showing only a person's free
+    // slots; visitors send a request the owner accepts or declines.
+    addColumnIfMissing('users', 'shareToken TEXT');
+    db.run(`CREATE TABLE IF NOT EXISTS booking_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT,
+    name TEXT,
+    email TEXT,
+    note TEXT,
+    startISO TEXT,
+    endISO TEXT,
+    status TEXT DEFAULT 'pending',
+    createdAt TEXT DEFAULT CURRENT_TIMESTAMP
+  )`);
+
+    // --- Mutual friendships --------------------------------------------------
+    // Friends used to be one-sided (anyone could add anyone). Now both sides
+    // must agree. Existing one-sided rows are grandfathered into mutual ones
+    // exactly once, tracked in meta.
+    db.run(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`);
+    db.get(`SELECT value FROM meta WHERE key = 'friends_mutual_v1'`, [], (err, row) => {
+        if (err || row) return;
+        db.run(`INSERT OR IGNORE INTO friends (user_id, friend_id) SELECT friend_id, user_id FROM friends`);
+        db.run(`INSERT OR IGNORE INTO meta (key, value) VALUES ('friends_mutual_v1', 'done')`);
+    });
 
     // --- Legacy local profile ---------------------------------------------
     // Before accounts existed, this app had one implicit local profile

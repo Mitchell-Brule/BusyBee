@@ -1,5 +1,7 @@
-const API_BASE = 'http://localhost:3000';
 const IS_EXTENSION = typeof chrome !== 'undefined' && !!chrome.storage;
+// The web app talks to whatever address served it (so it also works from a
+// phone on the same network); the extension always uses the local server.
+const API_BASE = !IS_EXTENSION && location.protocol.startsWith('http') ? location.origin : 'http://localhost:3000';
 
 const STATUS_COLORS = {
     'Available': 'var(--available-dot)',
@@ -27,6 +29,9 @@ let currentNavDate = new Date();
 let importedEventsCache = [];
 let armedReminders = new Set();
 let selectedDays = new Set();
+const nextFreeAnswers = new Map(); // friend id -> text, survives the 20s refresh
+let confirmRemoveId = null;
+let buffersEdited = false;
 
 // ---------------------------------------------------------------- storage
 // The extension persists the session token via chrome.storage.local; the
@@ -61,12 +66,14 @@ async function apiFetch(path, options = {}) {
     try {
         res = await fetch(API_BASE + path, Object.assign({}, options, { headers }));
     } catch (err) {
-        throw new Error('Can\'t reach the BusyBee server. Is it running on localhost:3000?');
+        throw new Error('Can\'t reach the BusyBee server. Is it still running?');
     }
 
     if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/signup') {
         await clearToken();
-        showAuth();
+        // Reload so nothing from the old session stays on screen.
+        if (currentUser) { currentUser = null; location.reload(); }
+        else showAuth();
         throw new Error('Session expired. Please log in again.');
     }
 
@@ -87,7 +94,33 @@ function formatTime(iso, timezone) {
     if (!iso) return '';
     return new Date(iso).toLocaleTimeString('en-US', { timeZone: timezone, hour: '2-digit', minute: '2-digit' });
 }
+// For buttons that undo something: the first tap changes the label, a second
+// tap within a few seconds goes ahead.
+function tapAgain(button, label) {
+    if (button.dataset.armed) return true;
+    const before = button.innerHTML;
+    button.dataset.armed = '1';
+    button.textContent = label;
+    button.classList.add('armed');
+    setTimeout(() => { delete button.dataset.armed; button.innerHTML = before; button.classList.remove('armed'); }, 4000);
+    return false;
+}
 function isFreeStatus(status) { return status === 'Available' || status === 'Available Soon'; }
+// "5:00 PM", or "Tue 9:00 AM" when it isn't today.
+function formatUntil(iso, timezone) {
+    const d = new Date(iso);
+    const day = (x) => x.toLocaleDateString('en-US', { timeZone: timezone });
+    const time = d.toLocaleTimeString('en-US', { timeZone: timezone, hour: 'numeric', minute: '2-digit' });
+    return day(d) === day(new Date()) ? time : d.toLocaleDateString('en-US', { timeZone: timezone, weekday: 'short' }) + ' ' + time;
+}
+function viewerTz() { return (currentUser && currentUser.timezone) || Intl.DateTimeFormat().resolvedOptions().timeZone; }
+// Adds the zone to a <select> if the browser's list lacks it (e.g. "UTC").
+function ensureZoneOption(select, zone) {
+    if (!zone || [...select.options].some(o => o.value === zone)) return;
+    const opt = document.createElement('option');
+    opt.value = zone; opt.innerText = zone.replace(/_/g, ' ');
+    select.appendChild(opt);
+}
 
 // ---------------------------------------------------------------- boot
 document.addEventListener('DOMContentLoaded', init);
@@ -132,6 +165,7 @@ async function showApp() {
     fetchImportedEvents();
     renderCalendarSources();
     renderBlocks();
+    if (typeof initPlan === 'function') initPlan();
 
     if (!IS_EXTENSION && 'Notification' in window && Notification.permission === 'default') {
         Notification.requestPermission();
@@ -159,6 +193,8 @@ function populateTimezones() {
             if (z === guess) opt.selected = true;
             select.appendChild(opt);
         });
+        ensureZoneOption(select, guess);
+        select.value = guess;
     });
 }
 
@@ -216,9 +252,10 @@ function hideAuthError() { document.getElementById('auth-error').hidden = true; 
 function wireAppChrome() {
     document.getElementById('signOutBtn').onclick = async () => {
         await clearToken();
+        // A full reload is the one sure way to leave none of this account's
+        // contacts, plans or calendar on screen for the next person.
         currentUser = null;
-        document.getElementById('auth-form').reset();
-        showAuth();
+        location.reload();
     };
 
     document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -227,6 +264,8 @@ function wireAppChrome() {
             document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
             btn.classList.add('active');
             document.getElementById('view-' + btn.dataset.view).classList.add('active');
+            // Accepted plans and bookings add events behind the calendar's back.
+            if (btn.dataset.view === 'calendar') { fetchImportedEvents(); renderCalendarSources(); }
         };
     });
 
@@ -249,9 +288,14 @@ function wireAppChrome() {
     document.getElementById('prevMonth').onclick = () => { currentNavDate.setMonth(currentNavDate.getMonth() - 1); renderCalendarGrid(); };
     document.getElementById('nextMonth').onclick = () => { currentNavDate.setMonth(currentNavDate.getMonth() + 1); renderCalendarGrid(); };
     document.getElementById('addEventBtn').onclick = addManualEvent;
+    // Picking a start fills in an end one hour later (still editable).
+    document.getElementById('eventStart').onchange = (e) => {
+        const end = document.getElementById('eventEnd');
+        if (e.target.value && (!end.value || end.value <= e.target.value)) end.value = oneHourAfter(e.target.value);
+    };
 
-    document.getElementById('bufferBefore').oninput = (e) => document.getElementById('beforeVal').innerText = e.target.value;
-    document.getElementById('bufferAfter').oninput = (e) => document.getElementById('afterVal').innerText = e.target.value;
+    document.getElementById('bufferBefore').oninput = (e) => { buffersEdited = true; document.getElementById('beforeVal').innerText = e.target.value; };
+    document.getElementById('bufferAfter').oninput = (e) => { buffersEdited = true; document.getElementById('afterVal').innerText = e.target.value; };
     document.getElementById('saveBuffersBtn').onclick = saveBuffers;
     document.getElementById('saveAccountBtn').onclick = saveAccount;
 
@@ -270,15 +314,18 @@ async function refreshMyStatus() {
 
         let detail = `${data.localTime} · ${data.timezone}`;
         if (data.availability.validUntil) {
-            detail = `${data.availability.reason} until ${formatTime(data.availability.validUntil, data.timezone)} · ${detail}`;
+            detail = `${data.availability.reason} · free at ${formatUntil(data.availability.validUntil, data.timezone)} · ${detail}`;
         }
         document.getElementById('myStatusDetail').innerText = detail;
         document.getElementById('dndSwitch').classList.toggle('on', data.dnd);
 
-        document.getElementById('bufferBefore').value = data.bufferBefore;
-        document.getElementById('beforeVal').innerText = data.bufferBefore;
-        document.getElementById('bufferAfter').value = data.bufferAfter;
-        document.getElementById('afterVal').innerText = data.bufferAfter;
+        // Don't yank the sliders back while an unsaved change is on them.
+        if (!buffersEdited) {
+            document.getElementById('bufferBefore').value = data.bufferBefore;
+            document.getElementById('beforeVal').innerText = data.bufferBefore;
+            document.getElementById('bufferAfter').value = data.bufferAfter;
+            document.getElementById('afterVal').innerText = data.bufferAfter;
+        }
     } catch (err) { /* transient - next poll retries */ }
 }
 
@@ -316,23 +363,31 @@ async function checkReminders() {
     try { data = await apiFetch('/api/reminders/check'); } catch (err) { return; }
     if (!data.ready || !data.ready.length) return;
 
-    data.ready.forEach(r => {
-        armedReminders.delete(r.targetId);
-        notify(`${r.name} is free`, `Now showing: ${r.status}`);
-    });
+    data.ready.forEach(r => armedReminders.delete(r.targetId));
+    const lines = data.ready.map(r => r.status === 'Available Soon' ? `${r.name} is free in a few minutes` : `${r.name} is free now`);
+    // Shown on the page too: browser notifications may be switched off, and a
+    // reminder is only reported once.
+    const msg = document.getElementById('addFriendMsg');
+    msg.hidden = false; msg.className = 'inline-msg success'; msg.innerText = lines.join(' · ');
+    lines.forEach(line => notify(line, 'You asked BusyBee to remind you.'));
     refreshFriends();
 }
 
 function notify(title, body) {
-    if (IS_EXTENSION && chrome.notifications) {
-        chrome.notifications.create({ type: 'basic', iconUrl: 'icons/icon128.png', title, message: body });
-    } else if ('Notification' in window && Notification.permission === 'granted') {
-        new Notification(title, { body });
-    }
+    // Some phone browsers throw on new Notification(); that must never take
+    // down the list that was being refreshed.
+    try {
+        if (IS_EXTENSION && chrome.notifications) {
+            chrome.notifications.create({ type: 'basic', iconUrl: 'icons/icon128.png', title, message: body });
+        } else if ('Notification' in window && Notification.permission === 'granted') {
+            new Notification(title, { body });
+        }
+    } catch (_) { /* no notifications here */ }
 }
 
 // ---------------------------------------------------------------- friends
 async function refreshFriends() {
+    loadFriendRequests();
     const list = document.getElementById('friendsList');
     try {
         const data = await apiFetch('/api/friends');
@@ -343,12 +398,13 @@ async function refreshFriends() {
         list.innerHTML = data.friends.map(f => {
             const color = STATUS_COLORS[f.availability.status] || 'var(--gray-300)';
             let statusText = f.availability.status;
-            if (f.availability.validUntil) statusText += ` · ${formatTime(f.availability.validUntil, f.timezone)}${f.availability.reason ? ' (' + f.availability.reason + ')' : ''}`;
+            if (f.availability.validUntil) statusText += ` · free at ${formatUntil(f.availability.validUntil, viewerTz())} your time`;
+            const nextFree = nextFreeAnswers.get(f.id);
 
             const armed = armedReminders.has(f.id);
             const free = isFreeStatus(f.availability.status);
             const callBtn = (free && f.phone)
-                ? `<a class="call-link" href="tel:${f.phone}" title="Call ${f.name}"><svg class="icon" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.902.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.908.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg></a>`
+                ? `<a class="call-link" href="tel:${escHtml(f.phone)}" title="Call ${escHtml(f.name)}"><svg class="icon" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.902.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.908.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg></a>`
                 : '';
             const bellBtn = !free
                 ? `<button class="bell-btn ${armed ? 'active' : ''}" title="${armed ? 'Cancel reminder' : 'Remind me when free'}" data-remind="${f.id}"><svg class="icon" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>`
@@ -356,25 +412,89 @@ async function refreshFriends() {
 
             return `
             <div class="row">
-                <div class="avatar" style="background:${avatarColor(f.name)}">${initials(f.name)}</div>
+                <div class="avatar" style="background:${avatarColor(f.name)}">${escHtml(initials(f.name))}</div>
                 <div class="row-info">
-                    <div class="row-name"><span class="dot" style="background:${color}"></span>${f.name}</div>
-                    <div class="row-meta">${statusText}</div>
-                    <div class="row-time">${f.localTime} · ${f.timezone}</div>
+                    <div class="row-name"><span class="dot" style="background:${color}"></span>${escHtml(f.name)}</div>
+                    <div class="row-meta">${escHtml(statusText)}</div>
+                    <div class="row-time">${escHtml(f.localTime)} their time · ${escHtml(f.timezone)}</div>
+                    <div class="friend-extra">
+                        <button class="link-btn" data-planwith="${f.id}">Plan something</button>
+                        ${free ? '' : nextFree ? `<span class="row-meta">${escHtml(nextFree)}</span>` : `<button class="link-btn" data-nextfree="${f.id}">When are they free?</button>`}
+                    </div>
                 </div>
                 <div class="row-actions">
                     ${callBtn}${bellBtn}
-                    <button class="remove-btn" title="Remove" data-id="${f.id}">
+                    ${confirmRemoveId === f.id
+                        ? `<button class="btn-sm ghost remove-btn-confirm" data-id="${f.id}">Remove?</button>`
+                        : `<button class="remove-btn" title="Remove" data-id="${f.id}">
                         <svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                    </button>
+                    </button>`}
                 </div>
             </div>`;
         }).join('');
-        list.querySelectorAll('.remove-btn').forEach(btn => btn.onclick = () => removeFriend(btn.dataset.id));
+        // Two taps to remove a contact: the first only asks.
+        list.querySelectorAll('.remove-btn').forEach(btn => btn.onclick = () => {
+            confirmRemoveId = btn.dataset.id;
+            refreshFriends();
+            setTimeout(() => { if (confirmRemoveId === btn.dataset.id) { confirmRemoveId = null; refreshFriends(); } }, 5000);
+        });
+        list.querySelectorAll('.remove-btn-confirm').forEach(btn => btn.onclick = () => { confirmRemoveId = null; removeFriend(btn.dataset.id); });
+        list.querySelectorAll('[data-planwith]').forEach(btn => btn.onclick = () => planWith(btn.dataset.planwith));
+        list.querySelectorAll('[data-nextfree]').forEach(btn => btn.onclick = () => showNextFree(btn));
         list.querySelectorAll('[data-remind]').forEach(btn => btn.onclick = () => toggleReminder(btn.dataset.remind));
     } catch (err) {
-        list.innerHTML = `<div class="empty-state">${err.message}</div>`;
+        list.innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
     }
+}
+
+async function showNextFree(btn) {
+    btn.disabled = true;
+    try {
+        const id = btn.dataset.nextfree;
+        const r = await apiFetch(`/api/schedule/next-free?id=${id}&minutes=30`);
+        const text = r.dnd && (!r.found || r.nowFree) ? 'On Do Not Disturb right now'
+            : !r.found ? 'No 30 min gap in the next 2 weeks'
+            : r.nowFree ? 'Free for 30+ min right now'
+            : `Next free for 30+ min: ${formatUntil(r.startISO, viewerTz())} your time`;
+        nextFreeAnswers.set(id, text);
+        // The answer goes stale, so offer the button again after 5 minutes.
+        setTimeout(() => nextFreeAnswers.delete(id), 5 * 60000);
+        refreshFriends();
+    } catch (err) { btn.innerText = err.message; }
+}
+
+function escHtml(t) {
+    return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function loadFriendRequests() {
+    const box = document.getElementById('friendRequests');
+    if (!box) return;
+    try {
+        const { incoming, outgoing } = await apiFetch('/api/friends/requests');
+        if (!incoming.length && !outgoing.length) { box.innerHTML = ''; return; }
+        box.innerHTML = '<div class="panel">' +
+            (incoming.length ? '<h3>Requests</h3>' + incoming.map(r => `
+                <div class="row">
+                    <div class="avatar" style="background:${avatarColor(r.name)}">${escHtml(initials(r.name))}</div>
+                    <div class="row-info"><div class="row-name">${escHtml(r.name)}</div><div class="row-meta">${escHtml(r.email || '')} wants to connect</div></div>
+                    <div class="row-actions">
+                        <button class="btn-sm" data-freq-accept="${r.id}">Accept</button>
+                        <button class="btn-sm ghost" data-freq-ignore="${r.id}">Ignore</button>
+                    </div>
+                </div>`).join('') : '') +
+            (outgoing.length ? `<div class="panel-hint" style="margin:${incoming.length ? 10 : 0}px 0 0;">Waiting on ${outgoing.map(o => `${escHtml(o.name)} <button class="link-btn" data-freq-cancel="${o.id}">cancel</button>`).join(', ')}</div>` : '') +
+            '</div>';
+        box.querySelectorAll('[data-freq-accept]').forEach(b => b.onclick = async () => {
+            await apiFetch(`/api/friends/requests/${b.dataset.freqAccept}/accept`, { method: 'POST' }).catch(() => {});
+            refreshFriends();
+        });
+        box.querySelectorAll('[data-freq-cancel]').forEach(b => b.onclick = () => removeFriend(b.dataset.freqCancel));
+        box.querySelectorAll('[data-freq-ignore]').forEach(b => b.onclick = async () => {
+            await apiFetch(`/api/friends/requests/${b.dataset.freqIgnore}`, { method: 'DELETE' }).catch(() => {});
+            loadFriendRequests();
+        });
+    } catch (err) { box.innerHTML = ''; }
 }
 
 async function addFriend() {
@@ -418,12 +538,12 @@ async function importContacts() {
 
         results.innerHTML = data.matched.map(m => `
             <div class="row">
-                <div class="avatar" style="background:${avatarColor(m.name)}">${initials(m.name)}</div>
+                <div class="avatar" style="background:${avatarColor(m.name)}">${escHtml(initials(m.name))}</div>
                 <div class="row-info">
-                    <div class="row-name">${m.name}</div>
-                    <div class="row-meta">${m.email}</div>
+                    <div class="row-name">${escHtml(m.name)}</div>
+                    <div class="row-meta">${escHtml(m.contact)}</div>
                 </div>
-                <button class="btn-sm ${m.alreadyFriend ? 'ghost' : ''}" data-import-add="${m.id}" data-email="${m.email}" ${m.alreadyFriend ? 'disabled' : ''}>
+                <button class="btn-sm ${m.alreadyFriend ? 'ghost' : ''}" data-import-add="${m.id}" data-contact="${escHtml(m.contact)}" ${m.alreadyFriend ? 'disabled' : ''}>
                     ${m.alreadyFriend ? 'Added' : 'Add'}
                 </button>
             </div>`).join('');
@@ -432,8 +552,8 @@ async function importContacts() {
             btn.onclick = async () => {
                 btn.disabled = true; btn.innerText = 'Adding…';
                 try {
-                    await apiFetch('/api/friends', { method: 'POST', body: JSON.stringify({ email: btn.dataset.email }) });
-                    btn.innerText = 'Added'; btn.classList.add('ghost');
+                    const added = await apiFetch('/api/friends', { method: 'POST', body: JSON.stringify({ query: btn.dataset.contact }) });
+                    btn.innerText = added.pending ? 'Requested' : 'Added'; btn.classList.add('ghost');
                     refreshFriends();
                 } catch (err) {
                     btn.disabled = false; btn.innerText = 'Add';
@@ -485,13 +605,14 @@ async function renderCalendarSources() {
         const data = await apiFetch('/api/calendar-sources');
         if (!data.sources.length) { box.innerHTML = '<div class="empty-state">No calendars uploaded yet.</div>'; return; }
         box.innerHTML = data.sources.map(s => `
-            <span class="source-chip">${s.source} · ${s.count}
-                <button class="remove-btn" style="width:18px;height:18px;" data-source="${s.source}">
+            <span class="source-chip">${escHtml(sourceName(s.source))} · ${s.count}
+                <button class="remove-btn" style="width:18px;height:18px;" title="Remove this calendar" data-source="${escHtml(s.source)}">
                     <svg class="icon" style="width:11px;height:11px;" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                 </button>
             </span>`).join('');
         box.querySelectorAll('[data-source]').forEach(btn => {
             btn.onclick = async () => {
+                if (!tapAgain(btn, 'Remove?')) return;
                 await apiFetch('/api/calendar-sources/' + encodeURIComponent(btn.dataset.source), { method: 'DELETE' });
                 await fetchImportedEvents();
                 renderCalendarSources();
@@ -499,6 +620,13 @@ async function renderCalendarSources() {
             };
         });
     } catch (err) { /* ignore */ }
+}
+
+// "2026-12-03T23:30" -> "2026-12-04T00:30", in the datetime-local format.
+function oneHourAfter(value) {
+    const d = new Date(new Date(value).getTime() + 3600000);
+    const two = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
 async function addManualEvent() {
@@ -543,7 +671,7 @@ function renderCalendarGrid() {
     for (let day = 1; day <= totalDays; day++) {
         const cell = document.createElement('div'); cell.className = 'day'; cell.innerText = day;
         const targetDateStr = new Date(year, month, day).toDateString();
-        const dayEvents = importedEventsCache.filter(ev => new Date(ev.startISO).toDateString() === targetDateStr);
+        const dayEvents = eventsOn(targetDateStr);
         if (dayEvents.length) cell.classList.add('has-events');
         cell.onclick = () => {
             grid.querySelectorAll('.day').forEach(d => d.classList.remove('selected'));
@@ -554,15 +682,34 @@ function renderCalendarGrid() {
     }
 }
 
+// Every event touching that day, including ones that started earlier
+// (a week-long trip shows on all seven days).
+function eventsOn(dateString) {
+    const dayStart = new Date(dateString);
+    const dayEnd = new Date(dayStart.getFullYear(), dayStart.getMonth(), dayStart.getDate() + 1);
+    return importedEventsCache.filter(ev => new Date(ev.startISO) < dayEnd && new Date(ev.endISO) > dayStart);
+}
+function sourceName(source) {
+    if (source === 'manual') return 'Added by you';
+    if (source.startsWith('plan:')) return 'Plan';
+    if (source.startsWith('booking:')) return 'Booking';
+    return source;
+}
+
 function showDayDetail(dateString, events) {
     const box = document.getElementById('calDetail');
     const label = new Date(dateString).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
     if (!events.length) { box.innerHTML = `<strong>${label}</strong><div class="row-meta">No events.</div>`; return; }
     box.innerHTML = `<strong>${label}</strong>` + events.map(ev => {
-        const start = new Date(ev.startISO).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const end = new Date(ev.endISO).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const del = ev.source === 'manual' ? `<button class="remove-btn" style="width:18px;height:18px;flex-shrink:0;" data-del-event="${ev.id}"><svg class="icon" style="width:11px;height:11px;" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>` : '';
-        return `<div class="cal-event"><span>${ev.summary} <span class="cal-event-source">— ${ev.source}</span></span><span class="row-meta">${start}–${end}</span>${del}</div>`;
+        // Times on another day carry the date, so "11:00 PM–1:00 AM" is clear.
+        const when = (iso) => {
+            const d = new Date(iso);
+            const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            return d.toDateString() === dateString ? time : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + time;
+        };
+        const start = when(ev.startISO), end = when(ev.endISO);
+        const del = (ev.source === 'manual' || ev.source.startsWith('booking:')) ? `<button class="remove-btn" style="width:18px;height:18px;flex-shrink:0;" data-del-event="${ev.id}"><svg class="icon" style="width:11px;height:11px;" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>` : '';
+        return `<div class="cal-event"><span>${escHtml(ev.summary)} <span class="cal-event-source">— ${escHtml(sourceName(ev.source))}</span></span><span class="row-meta">${start}–${end}</span>${del}</div>`;
     }).join('');
     box.querySelectorAll('[data-del-event]').forEach(btn => {
         btn.onclick = async () => {
@@ -570,7 +717,7 @@ function showDayDetail(dateString, events) {
             await fetchImportedEvents();
             renderCalendarSources();
             refreshMyStatus();
-            showDayDetail(dateString, importedEventsCache.filter(ev => new Date(ev.startISO).toDateString() === dateString));
+            showDayDetail(dateString, eventsOn(dateString));
         };
     });
 }
@@ -579,6 +726,7 @@ function showDayDetail(dateString, events) {
 function fillAccountForm() {
     document.getElementById('acctEmail').innerText = currentUser.email;
     document.getElementById('acctName').value = currentUser.name || '';
+    ensureZoneOption(document.getElementById('acctTimezone'), currentUser.timezone);
     document.getElementById('acctTimezone').value = currentUser.timezone || '';
     document.getElementById('acctPhone').value = currentUser.phone || '';
 }
@@ -618,6 +766,7 @@ async function saveBuffers() {
             })
         });
         msg.className = 'inline-msg success'; msg.innerText = data.message;
+        buffersEdited = false;
         refreshMyStatus(); refreshFriends();
     } catch (err) {
         msg.className = 'inline-msg error'; msg.innerText = err.message;
@@ -656,6 +805,9 @@ async function addBlock() {
     const label = document.getElementById('blockLabel').value.trim();
     if (!label) { msg.className = 'inline-msg error'; msg.innerText = 'Give it a label.'; return; }
     if (!selectedDays.size) { msg.className = 'inline-msg error'; msg.innerText = 'Pick at least one day.'; return; }
+
+    const from = document.getElementById('blockStart').value, to = document.getElementById('blockEnd').value;
+    if (!from || !to) { msg.className = 'inline-msg error'; msg.innerText = 'Set both a start and an end time.'; return; }
 
     msg.className = 'inline-msg'; msg.innerText = 'Saving…';
     try {
@@ -701,8 +853,8 @@ async function renderBlocks() {
             return `
             <div class="block-item ${b.enabled ? '' : 'disabled'}">
                 <div class="block-item-info">
-                    <div class="block-item-label">${b.label}</div>
-                    <div class="block-item-meta">${minutesToTime(b.startMinutes)}–${minutesToTime(b.endMinutes)} · ${b.days.join(' ')}</div>
+                    <div class="block-item-label">${escHtml(b.label)}</div>
+                    <div class="block-item-meta">${minutesToTime(b.startMinutes)}–${minutesToTime(b.endMinutes)}${b.endMinutes <= b.startMinutes ? ' (next day)' : ''} · ${escHtml(b.days.join(' '))}</div>
                     <div class="block-item-meta">grace ${before} before / ${after} after</div>
                 </div>
                 <div class="block-item-actions">
@@ -714,6 +866,6 @@ async function renderBlocks() {
         list.querySelectorAll('.switch[data-id]').forEach(sw => sw.onclick = () => toggleBlock(sw.dataset.id, sw.dataset.enabled !== 'true'));
         list.querySelectorAll('[data-del]').forEach(btn => btn.onclick = () => deleteBlock(btn.dataset.del));
     } catch (err) {
-        list.innerHTML = `<div class="empty-state">${err.message}</div>`;
+        list.innerHTML = `<div class="empty-state">${escHtml(err.message)}</div>`;
     }
 }
