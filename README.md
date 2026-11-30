@@ -24,6 +24,13 @@ Only free/busy leaves your account: the contacts list, find-a-time, heatmap, nex
 
 The server listens on your whole network. Only this computer can claim the old local profile or log in to the demo accounts.
 
+### Network access (so your phone can use it)
+Open `http://<this PC's Wi-Fi address>:3000` on a phone on the same Wi-Fi. The same is true for everyone else on that Wi-Fi:
+- the connection is plain HTTP, so someone on the network could read passwords and calendar traffic;
+- anyone who can reach the page can create an account (they see no one's free/busy without an accepted friend request).
+
+Use it that way only on a network you trust. On shared Wi-Fi (campus, café), either stop the server when you are done, or block it in Windows: *Windows Security, Firewall & network protection, Allow an app through firewall*, then untick **Public** for *Node.js JavaScript Runtime* (this blocks every Node server from the network, not only BusyBee; the extension and `http://localhost:3000` on this PC keep working).
+
 ## Calendars and time zones
 Imports expand repeating events from 60 days back to 400 days ahead, so re-import now and then. British Columbia stopped changing clocks in November 2026; `tz.js` corrects older Node.js releases until you update Node.
 
