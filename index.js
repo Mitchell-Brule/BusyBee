@@ -10,6 +10,7 @@ const rateLimit = require('express-rate-limit');
 const { isValidTimeZone, effectiveZone } = require('./tz');
 const { parseCalendar } = require('./icsImport');
 const { cleanText, isEmail, parseDate } = require('./validate');
+const { readPrefs } = require('./bookingPrefs');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -266,6 +267,39 @@ app.patch('/api/account', requireAuth, asyncRoute(async (req, res) => {
     values.push(req.userId);
     await db.runAsync(`UPDATE users SET ${fields.join(', ')} WHERE id = ?`, values);
     res.json({ message: 'Account updated.' });
+}));
+
+// Everything this account has put into BusyBee, as one file to keep.
+app.get('/api/account/export', requireAuth, asyncRoute(async (req, res) => {
+    const me = req.userId;
+    const profile = await db.getAsync(
+        `SELECT name, email, timezone, phone, bufferBefore, bufferAfter, bookingPrefs FROM users WHERE id = ?`, [me]);
+    if (!profile) return res.status(404).json({ error: 'User not found.' });
+    const { bookingPrefs, ...account } = profile;
+    const groups = await db.allAsync(`SELECT id, name FROM groups WHERE user_id = ?`, [me]);
+    const contacts = await mutualFriendIds(db, me);
+    for (const g of groups) {
+        // Only people who are still contacts: names of anyone else are not ours to keep.
+        const members = await db.allAsync(
+            `SELECT u.id, u.name FROM group_members m JOIN users u ON u.id = m.friend_id WHERE m.group_id = ?`, [g.id]);
+        g.members = members.filter(m => contacts.includes(m.id)).map(m => m.name);
+        delete g.id;
+    }
+    const file = {
+        app: 'BusyBee', exportedAt: new Date().toISOString(), account,
+        bookingPage: readPrefs(bookingPrefs),
+        routine: (await db.allAsync(`SELECT * FROM custom_blocks WHERE user_id = ?`, [me])).map(({ id, user_id, ...b }) => b),
+        events: await db.allAsync(`SELECT summary, startISO, endISO, source FROM imported_events WHERE user_id = ? ORDER BY startISO`, [me]),
+        groups,
+        plans: await db.allAsync(
+            `SELECT p.title, p.startISO, p.endISO, p.note, p.status, CASE WHEN p.creator_id = ? THEN 'organiser' ELSE i.response END AS you
+             FROM plans p LEFT JOIN plan_invites i ON i.plan_id = p.id AND i.user_id = ?
+             WHERE p.creator_id = ? OR i.user_id IS NOT NULL ORDER BY p.startISO`, [me, me, me]),
+        bookings: await db.allAsync(
+            `SELECT name, email, note, startISO, endISO, status, createdAt FROM booking_requests WHERE owner_id = ? ORDER BY startISO`, [me])
+    };
+    res.set('Content-Disposition', 'attachment; filename="busybee-backup.json"');
+    res.json(file);
 }));
 
 // --- My presence -------------------------------------------------------

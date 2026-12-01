@@ -151,6 +151,7 @@ db.serialize(() => {
     // A public, no-account page (/book/<token>) showing only a person's free
     // slots; visitors send a request the owner accepts or declines.
     addColumnIfMissing('users', 'shareToken TEXT');
+    addColumnIfMissing('users', 'bookingPrefs TEXT'); // JSON, see bookingPrefs.js
     db.run(`CREATE TABLE IF NOT EXISTS booking_requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner_id TEXT,

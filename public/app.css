@@ -416,7 +416,7 @@ body.is-webapp .view {
 .resp { font-size: 0.68em; padding: 2px 7px; border-radius: 999px; background: var(--gray-100); color: var(--text-muted); }
 .resp.accepted { background: #dcfce7; color: var(--available); }
 .resp.declined { background: var(--danger-soft); color: var(--danger); }
-.plan-actions { margin-top: 8px; display: flex; gap: 6px; }
+.plan-actions { margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; }
 
 .week-row, .week-ticks { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
 .week-label { width: 62px; flex-shrink: 0; font-size: 0.7em; color: var(--text-muted); }
@@ -432,3 +432,13 @@ body.is-webapp .view {
 .friend-extra { display: flex; gap: 8px; align-items: center; margin-top: 2px; }
 .friend-extra .link-btn { padding: 0; font-size: 0.72em; }
 .blockers { font-size: 0.78em; color: var(--text-muted); text-align: center; padding: 0 4px 10px; }
+
+/* Booking page settings */
+.bk-settings summary { cursor: pointer; font-weight: 700; font-size: 0.9em; }
+.bk-settings form { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.bk-label { display: flex; flex-direction: column; gap: 4px; font-size: 0.77em; color: var(--text-muted); font-weight: 600; }
+.bk-label input, .bk-label select, .bk-label textarea { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 1.1em; font-family: inherit; font-weight: 400; color: var(--text); background: var(--surface); width: 100%; min-width: 0; }
+.bk-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.bk-ticks { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: -4px; }
+.bk-tick { display: inline-flex; align-items: center; gap: 4px; font-size: 0.82em; cursor: pointer; }
+.plan-actions a.btn-sm { text-decoration: none; display: inline-flex; align-items: center; }

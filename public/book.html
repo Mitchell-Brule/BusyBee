@@ -19,6 +19,7 @@
     .form input, .form textarea { padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 0.9em; font-family: inherit; }
     .chosen { font-size: 0.85em; font-weight: 600; }
     .durs { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+    .welcome { font-size: 0.88em; margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     .foot { margin-top: 18px; font-size: 0.7em; color: var(--text-faint); text-align: center; }
 </style>
 </head>
@@ -27,6 +28,7 @@
     <div class="brand"><div class="brand-mark">B</div><div class="brand-name">BusyBee</div></div>
     <h1 id="title">Loading…</h1>
     <p class="panel-hint" id="sub"></p>
+    <p class="welcome" id="welcome" hidden></p>
     <div class="durs" id="durs"></div>
     <div id="slots"></div>
     <div id="formBox"></div>
@@ -34,7 +36,6 @@
 </div>
 <script>
 const token = location.pathname.split('/').pop();
-const DAYS_AHEAD = 10;
 let data = null, chosen = null, duration = 30, sending = false;
 
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -47,7 +48,7 @@ async function load() {
     const wanted = duration;
     let res, j;
     try {
-        res = await fetch(`/api/public/${token}/slots?duration=${wanted}&days=${DAYS_AHEAD}`);
+        res = await fetch(`/api/public/${token}/slots?duration=${wanted}`);
         j = await res.json().catch(() => ({}));
     } catch (_) { res = null; }
     if (wanted !== duration) return; // a newer choice is already loading
@@ -55,10 +56,13 @@ async function load() {
         const gone = res && res.status === 404;
         $('title').innerText = gone ? 'Link not active' : "Couldn't load times";
         $('sub').innerText = gone ? (j.error || '') : res && res.status === 429 ? 'Too many tries — wait a minute, then reload the page.' : 'Check your connection, then reload the page.';
-        $('durs').innerHTML = ''; $('slots').innerHTML = '';
+        $('durs').innerHTML = ''; $('slots').innerHTML = ''; $('welcome').hidden = true;
         return;
     }
     data = j;
+    duration = j.durationMin; // the owner may not offer the length first asked for
+    $('welcome').innerText = j.message || '';
+    $('welcome').hidden = !j.message;
     document.title = `Book time with ${j.name} · BusyBee`;
     $('title').innerText = `Book time with ${j.name}`;
     $('sub').innerText = j.timezone === myTz ? `Times shown in your time zone (${myTz}).`
@@ -74,7 +78,7 @@ function render() {
     data.slots.forEach(s => { const k = day(s.startISO); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(s); });
     $('slots').innerHTML = byDay.size
         ? [...byDay].map(([k, list]) => `<div class="day-title">${esc(k)}</div><div class="slots">${list.map(s => `<button class="slot ${chosen === s.startISO ? 'on' : ''}" data-start="${esc(s.startISO)}">${esc(clock(s.startISO))}</button>`).join('')}</div>`).join('')
-        : `<div class="empty-state">No free times in the next ${DAYS_AHEAD} days.</div>`;
+        : `<div class="empty-state">No free times in the next ${data.days} day${data.days === 1 ? '' : 's'}.</div>`;
 }
 
 // The form is built once; switching times keeps whatever was typed.

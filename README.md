@@ -7,7 +7,7 @@ See when your friends are actually free — without showing what anyone is doing
 cp .env.example .env     # set JWT_SECRET
 npm install
 node index.js            # http://localhost:3000  (web app) ; extension/ = Chrome side panel
-npm test                 # engine, scheduling, API and regression tests (throwaway databases)
+npm test                 # engine, scheduling, API, regression and booking tests (throwaway databases)
 ```
 `DB_PATH=/some/file.db node index.js` runs against a different database (use this for experiments:
 the first signup on the main DB adopts the legacy `user-1` profile).
@@ -18,6 +18,11 @@ the first signup on the main DB adopts the legacy `user-1` profile).
 - **Plan** – *Find a time* for any group (daily window applied in everyone's own time zone, tells you who is the bottleneck when nothing fits), *Heatmap* of who's free when (tap a green cell to propose), saved groups, one-off or weekly plans with accept/decline + conflict warnings, `.ics` download, and a public **booking link**.
 - **Week** – your own week as day bars (busy incl. grace periods, free hours per day).
 - **Settings** – account, default grace period, routine (with starter templates).
+
+## Booking page
+Plan tab, **Booking page settings**: days, hours, meeting lengths, notice, how far ahead, a welcome message and where you meet (sent only in confirmations). Until you save, it offers what it always did: any day, 9-6, next 10 days.
+Accepted requests show under **Upcoming bookings** with a ready-to-send confirmation email (with an add-to-calendar link), an invite file and Cancel.
+**Settings, Download my data** saves your routine, events, groups, plans and bookings as one JSON file. There is no import yet.
 
 ## Privacy
 Only free/busy leaves your account: the contacts list, find-a-time, heatmap, next-free and the public booking page never include event titles. Booking requests need your approval before anything lands on your calendar, and BusyBee sends no email itself (it offers a pre-written one).
@@ -36,6 +41,6 @@ Imports expand repeating events from 60 days back to 400 days ahead, so re-impor
 
 ## Code map
 `availability.js` live status · `scheduling.js` busy intervals / common slots / suggestions / overlap grid ·
-`scheduleRoutes.js` find-time, heatmap, week, next-free, groups, plans, .ics · `bookingRoutes.js` booking link ·
+`scheduleRoutes.js` find-time, heatmap, week, next-free, groups, plans, .ics · `bookingRoutes.js` booking link · `bookingPrefs.js` booking page settings ·
 `public/plan.js` Plan + Week UI (copied to `extension/`) · `ics.js` calendar writer ·
 `icsImport.js` calendar reader · `tz.js` time zones · `validate.js` input checks.

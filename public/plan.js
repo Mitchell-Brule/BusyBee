@@ -65,6 +65,8 @@ async function initPlan() {
         $('view-plan').addEventListener('click', onPlanClick);
         $('bookingBox').addEventListener('click', onBookingClick);
         $('bookingRequests').addEventListener('click', onBookingClick);
+        const exportBtn = $('exportDataBtn');
+        if (exportBtn) exportBtn.addEventListener('click', downloadBackup);
     }
     await loadPeople();
     loadPlans();
@@ -397,7 +399,8 @@ function planWith(friendId) {
 async function loadBooking() {
     const box = $('bookingBox');
     try {
-        const [{ token }, { requests }] = await Promise.all([apiFetch('/api/booking-link'), apiFetch('/api/booking-requests')]);
+        const [{ token, prefs }, { requests, upcoming }] = await Promise.all([apiFetch('/api/booking-link'), apiFetch('/api/booking-requests')]);
+        Plan.upcoming = upcoming || [];
         const url = token ? `${API_BASE}/book/${token}` : '';
         const reqHtml = requests.map(r => `
             <div class="plan-card pending">
@@ -416,12 +419,24 @@ async function loadBooking() {
             : /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) ? 'This link only works for people on your Wi-Fi network.' : '';
         const note = Plan.bookNotice;
         const noteHtml = note ? `<div class="inline-msg success">${esc(note.message)} <a href="${esc(replyLink(note))}" target="_blank" rel="noopener">Email ${esc(note.name)}</a></div>` : '';
+        const upHtml = Plan.upcoming.map(u => `
+            <div class="plan-card">
+                <div class="plan-title-row"><strong>${esc(u.name)}</strong><span class="plan-by">${esc(u.email)}</span></div>
+                <div class="plan-when">${esc(fmtDay(u.startISO, myTz()))} · ${esc(fmtClock(u.startISO, myTz()))} – ${esc(fmtClock(u.endISO, myTz()))}</div>
+                <div class="plan-actions">
+                    <a class="btn-sm" href="${esc(replyLink({ ...u, status: 'accepted' }))}" target="_blank" rel="noopener">Email confirmation</a>
+                    <button class="btn-sm ghost" data-bkics="${u.id}">Invite file</button>
+                    <button class="btn-sm ghost" data-bkcancel="${u.id}">Cancel</button>
+                </div>
+            </div>`).join('');
         // Requests sit at the top of the tab, where the badge sends you.
-        $('bookingRequests').innerHTML = requests.length || note ? `<div class="panel">
-            <h3>Booking requests</h3>${reqHtml}${noteHtml}<div id="bookReqMsg" class="inline-msg" hidden></div></div>` : '';
+        const shown = requests.length || note || Plan.upcoming.length;
+        $('bookingRequests').innerHTML = shown ? `<div class="panel">
+            ${requests.length || note ? `<h3>Booking requests</h3>${reqHtml}` : ''}${noteHtml}
+            ${upHtml ? `<h3>Upcoming bookings</h3>${upHtml}` : ''}<div id="bookReqMsg" class="inline-msg" hidden></div></div>` : '';
         box.innerHTML = `<div class="panel">
             <h3>Booking link</h3>
-            <p class="panel-hint">Let anyone request a time from your free slots (9–6 your time) — without an account and without seeing your calendar. You approve every request.</p>
+            <p class="panel-hint">Let anyone request a time from your free slots (${esc(offerSummary(prefs))}) — without an account and without seeing your calendar. You approve every request.</p>
             ${token ? `<input type="text" id="bookUrl" readonly value="${esc(url)}">
                 <div class="panel-row" style="margin-top:8px;"><button class="btn-sm" data-bkcopy="1">Copy link</button>
                 <button class="btn-sm ghost" data-bknew="1">New link</button><button class="btn-sm ghost" data-bkoff="1">Turn off</button></div>`
@@ -429,7 +444,93 @@ async function loadBooking() {
             ${token && reach ? `<p class="panel-hint" style="margin:8px 0 0;">${esc(reach)}</p>` : ''}
             <div id="bookMsg" class="inline-msg" hidden></div>
         </div>`;
+        renderBookingSettings(token ? prefs : null);
     } catch (err) { box.innerHTML = ''; }
+}
+
+// ------------------------------------------------------------------ booking page settings
+const BK_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const BK_NOTICE = [[0, 'No notice'], [1, '1 hour'], [2, '2 hours'], [4, '4 hours'], [12, '12 hours'], [24, '1 day'], [48, '2 days'], [72, '3 days'], [168, '1 week']];
+const BK_LENGTHS = [15, 30, 45, 60, 90];
+const hhmm = (min) => `${String(Math.floor(min / 60) % 24).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+const clock12 = (min) => new Date(Date.UTC(2000, 0, 1, 0, min)).toLocaleTimeString('en-US', { timeZone: 'UTC', hour: 'numeric', minute: '2-digit' });
+
+function offerSummary(p) {
+    const days = p.days.length === 7 ? 'any day' : p.days.map(d => BK_DAYS[d]).join(', ');
+    return `${days}, ${clock12(p.startMin)} – ${clock12(p.endMin)} your time, next ${p.daysAhead} day${p.daysAhead === 1 ? '' : 's'}`;
+}
+
+// Lives beside the link panel, which is redrawn every 30 s: an open form is left alone.
+function renderBookingSettings(prefs) {
+    let box = $('bookingSettings');
+    if (!box) {
+        box = document.createElement('div');
+        box.id = 'bookingSettings';
+        $('bookingBox').after(box);
+        box.addEventListener('submit', saveBookingSettings);
+    }
+    if (!prefs) { box.innerHTML = ''; return; }
+    const open = box.querySelector('details');
+    if (open && open.open) return;
+    const tick = (name, value, label, on) => `<label class="bk-tick"><input type="checkbox" name="${name}" value="${value}" ${on ? 'checked' : ''}>${label}</label>`;
+    box.innerHTML = `<details class="panel bk-settings"><summary>Booking page settings</summary>
+        <form id="bkForm" novalidate>
+            <div class="bk-label">Days you take bookings</div>
+            <div class="bk-ticks">${BK_DAYS.map((d, i) => tick('bkDay', i, d, prefs.days.includes(i))).join('')}</div>
+            <div class="bk-two">
+                <label class="bk-label">From<input type="time" id="bkStart" step="900" value="${hhmm(prefs.startMin)}"></label>
+                <label class="bk-label">To<input type="time" id="bkEnd" step="900" value="${hhmm(prefs.endMin)}"></label>
+            </div>
+            <div class="bk-label">Meeting lengths (minutes)</div>
+            <div class="bk-ticks">${BK_LENGTHS.map(n => tick('bkLen', n, n, prefs.durations.includes(n))).join('')}</div>
+            <div class="bk-two">
+                <label class="bk-label">Notice needed<select id="bkNotice">${BK_NOTICE.map(([v, t]) => `<option value="${v}" ${v === prefs.noticeHours ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+                <label class="bk-label">Days ahead<input type="number" id="bkAhead" min="1" max="60" value="${prefs.daysAhead}"></label>
+            </div>
+            <label class="bk-label">Welcome message (visitors see this)<textarea id="bkMessage" rows="2" maxlength="300">${esc(prefs.message)}</textarea></label>
+            <label class="bk-label">Where you'll meet (only sent in confirmations)<input type="text" id="bkLocation" maxlength="200" value="${esc(prefs.location)}" placeholder="Video link, phone or address"></label>
+            <button type="submit" class="btn-sm">Save booking page</button>
+            <div id="bkSetMsg" class="inline-msg" hidden></div>
+        </form></details>`;
+}
+
+async function saveBookingSettings(e) {
+    e.preventDefault();
+    const msg = $('bkSetMsg');
+    const say = (text, kind) => { msg.hidden = false; msg.className = 'inline-msg ' + kind; msg.innerText = text; };
+    const ticked = (name) => [...document.querySelectorAll(`input[name="${name}"]:checked`)].map(i => Number(i.value));
+    if (!$('bkStart').value || !$('bkEnd').value) return say('Enter both times.', 'error');
+    const end = minutesFromTime($('bkEnd').value);
+    try {
+        await apiFetch('/api/booking-settings', { method: 'PUT', body: JSON.stringify({
+            days: ticked('bkDay'), durations: ticked('bkLen'),
+            startMin: minutesFromTime($('bkStart').value), endMin: end === 0 ? 1440 : end, // 00:00 as an end means midnight
+            noticeHours: Number($('bkNotice').value), daysAhead: Number($('bkAhead').value),
+            message: $('bkMessage').value, location: $('bkLocation').value
+        }) });
+        say('Booking page saved.', 'success');
+        loadBooking();
+    } catch (err) { say(err.message, 'error'); }
+}
+
+async function downloadFile(path, name, failure) {
+    const token = await getToken();
+    const res = await fetch(API_BASE + path, { headers: { Authorization: 'Bearer ' + token } });
+    if (!res.ok) throw new Error(failure);
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function downloadBackup() {
+    const msg = $('exportMsg');
+    msg.hidden = false; msg.className = 'inline-msg'; msg.innerText = 'Preparing…';
+    try {
+        await downloadFile('/api/account/export', `busybee-backup-${new Date().toISOString().slice(0, 10)}.json`, 'Could not make the backup.');
+        msg.className = 'inline-msg success'; msg.innerText = 'Backup downloaded.';
+    } catch (err) { msg.className = 'inline-msg error'; msg.innerText = err.message; }
 }
 
 // A ready-to-send email to the visitor; nothing is sent automatically.
@@ -438,16 +539,24 @@ function replyLink(n) {
         timeZone: myTz(), weekday: 'long', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'
     });
     const ok = n.status === 'accepted';
-    const subject = ok ? 'Confirmed: ' + when : 'About your time request';
-    const body = ok ? `Hi ${n.name},\n\nConfirmed for ${when}.\n\nSee you then,\n${currentUser.name}`
+    const cancelled = n.status === 'cancelled';
+    const subject = ok ? 'Confirmed: ' + when : cancelled ? 'Cancelled: ' + when : 'About your time request';
+    // A plain link: the visitor's own calendar opens with the time filled in.
+    const stamp = (iso) => new Date(iso).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+    const google = 'https://calendar.google.com/calendar/render?action=TEMPLATE' +
+        `&text=${encodeURIComponent('Meeting with ' + currentUser.name)}&dates=${stamp(n.startISO)}/${stamp(n.endISO)}` +
+        (n.location ? `&location=${encodeURIComponent(n.location)}` : '');
+    const body = ok ? `Hi ${n.name},\n\nConfirmed for ${when}.${n.location ? `\nWhere: ${n.location}` : ''}\n\nAdd it to your calendar: ${google}\n\nSee you then,\n${currentUser.name}`
+        : cancelled ? `Hi ${n.name},\n\nI have to cancel our meeting on ${when}. Could you pick another time?\n\n${currentUser.name}`
         : `Hi ${n.name},\n\nSorry, ${when} doesn't work for me. Could you pick another time?\n\n${currentUser.name}`;
     return `mailto:${encodeURIComponent(n.email).replace(/%40/g, '@')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
 
 async function onBookingClick(e) {
-    const t = e.target.closest('[data-bkcopy],[data-bknew],[data-bkoff],[data-bkresp]');
+    const t = e.target.closest('[data-bkcopy],[data-bknew],[data-bkoff],[data-bkresp],[data-bkics],[data-bkcancel]');
     if (!t) return;
-    const msg = (text, kind) => { const m = $(t.dataset.bkresp ? 'bookReqMsg' : 'bookMsg'); if (m) { m.hidden = false; m.className = 'inline-msg ' + (kind || ''); m.innerText = text; } };
+    const inRequests = t.dataset.bkresp || t.dataset.bkics || t.dataset.bkcancel;
+    const msg = (text, kind) => { const m = $(inRequests ? 'bookReqMsg' : 'bookMsg'); if (m) { m.hidden = false; m.className = 'inline-msg ' + (kind || ''); m.innerText = text; } };
     try {
         if (t.dataset.bkcopy) {
             const input = $('bookUrl'); input.select();
@@ -459,6 +568,13 @@ async function onBookingClick(e) {
         } else if (t.dataset.bkoff) {
             if (!tapAgain(t, 'Tap again to turn off')) return;
             await apiFetch('/api/booking-link', { method: 'DELETE' }); await loadBooking();
+        } else if (t.dataset.bkics) {
+            await downloadFile(`/api/booking-requests/${t.dataset.bkics}/invite.ics`, `booking-${t.dataset.bkics}.ics`, 'Could not make the invite file.');
+        } else if (t.dataset.bkcancel) {
+            if (!tapAgain(t, 'Tap again to cancel')) return;
+            Plan.bookNotice = await apiFetch(`/api/booking-requests/${t.dataset.bkcancel}/cancel`, { method: 'POST' });
+            await loadBooking();
+            if (typeof refreshMyStatus === 'function') refreshMyStatus();
         } else if (t.dataset.bkresp) {
             const r = await apiFetch(`/api/booking-requests/${t.dataset.bk}/respond`, { method: 'POST', body: JSON.stringify({ response: t.dataset.bkresp }) });
             Plan.bookNotice = r; // stays put through the 30s refresh

@@ -6,9 +6,12 @@ const path = require('path');
 const rateLimit = require('express-rate-limit');
 const { suggestTimes, busyIntervals, findCommonSlots } = require('./scheduling');
 const { cleanText, isEmail, parseDate } = require('./validate');
+const { DURATIONS, checkPrefs, readPrefs } = require('./bookingPrefs');
+const { buildIcs } = require('./ics');
+const { wallClock } = require('./tz');
 
 const DAY_MS = 86400000;
-const DURATIONS = [15, 30, 45, 60, 90];
+const HOUR_MS = 3600000;
 
 module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRoute, loadUserModel }) {
 
@@ -19,24 +22,25 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         const n = parseInt(v, 10);
         return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
     }
-    function bookableSlots(user, { durationMin, days, winStart, winEnd }) {
-        const fromMs = Math.ceil((Date.now() + 2 * 3600000) / 900000) * 900000; // 2h notice, 15-min grid
+    // Is that instant on a day of the week the owner takes bookings (in their zone)?
+    const bookableDay = (ms, zone, prefs) => prefs.days.includes(new Date(wallClock(ms, zone)).getUTCDay());
+    function bookableSlots(user, prefs, durationMin, days) {
+        const fromMs = Math.ceil((Date.now() + prefs.noticeHours * HOUR_MS) / 900000) * 900000; // 15-min grid
+        // The notice period must not eat into the days on offer.
+        const toMs = fromMs + days * DAY_MS;
         return suggestTimes([user], {
-            fromMs, toMs: fromMs + days * DAY_MS, durationMin,
-            stepMin: durationMin >= 60 ? 30 : durationMin, windowStartMin: winStart, windowEndMin: winEnd,
-            limit: 1000, perDay: 48
-        });
-    }
-    function ownerPrefs(q) {
-        return {
-            durationMin: DURATIONS.includes(parseInt(q.duration, 10)) ? parseInt(q.duration, 10) : 30,
-            days: clampInt(q.days, 7, 1, 21),
-            winStart: 540, winEnd: 1080 // 9:00-18:00 in the owner's zone
-        };
+            fromMs, toMs, durationMin,
+            stepMin: durationMin >= 60 ? 30 : durationMin, windowStartMin: prefs.startMin, windowEndMin: prefs.endMin,
+            limit: days * 100, perDay: 96
+        }).filter(s => bookableDay(s.start, user.timezone, prefs));
     }
     async function ownerByToken(token) {
         if (!/^[a-f0-9]{32}$/.test(String(token))) return null;
-        return db.getAsync(`SELECT id, name FROM users WHERE shareToken = ?`, [token]);
+        return db.getAsync(`SELECT id, name, bookingPrefs FROM users WHERE shareToken = ?`, [token]);
+    }
+    async function myPrefs(userId) {
+        const row = await db.getAsync(`SELECT bookingPrefs FROM users WHERE id = ?`, [userId]);
+        return readPrefs(row && row.bookingPrefs);
     }
 
     // One booking request at a time per owner, so two visitors submitting
@@ -58,8 +62,14 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
 
     // ---- owner: manage link ---------------------------------------------------
     app.get('/api/booking-link', requireAuth, asyncRoute(async (req, res) => {
-        const row = await db.getAsync(`SELECT shareToken FROM users WHERE id = ?`, [req.userId]);
-        res.json({ token: row && row.shareToken ? row.shareToken : null });
+        const row = await db.getAsync(`SELECT shareToken, bookingPrefs FROM users WHERE id = ?`, [req.userId]);
+        res.json({ token: row && row.shareToken ? row.shareToken : null, prefs: readPrefs(row && row.bookingPrefs) });
+    }));
+    app.put('/api/booking-settings', requireAuth, asyncRoute(async (req, res) => {
+        const { prefs, error } = checkPrefs(req.body);
+        if (error) return res.status(400).json({ error });
+        await db.runAsync(`UPDATE users SET bookingPrefs = ? WHERE id = ?`, [JSON.stringify(prefs), req.userId]);
+        res.json({ message: 'Booking page saved.', prefs });
     }));
     app.post('/api/booking-link', requireAuth, asyncRoute(async (req, res) => {
         const token = crypto.randomBytes(16).toString('hex');
@@ -82,7 +92,39 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
             ...r,
             conflict: me ? busyIntervals(me.user, new Date(r.startISO).getTime(), new Date(r.endISO).getTime()).length > 0 : false
         }));
-        res.json({ requests });
+        const upcoming = await db.allAsync(
+            `SELECT id, name, email, note, startISO, endISO, status FROM booking_requests
+             WHERE owner_id = ? AND status = 'accepted' AND endISO > ? ORDER BY startISO ASC`,
+            [req.userId, new Date().toISOString()]);
+        const { location } = await myPrefs(req.userId);
+        res.json({ requests, upcoming: upcoming.map(u => ({ ...u, location })) });
+    }));
+
+    // A calendar file for one confirmed booking, to attach to the confirmation email.
+    app.get('/api/booking-requests/:id/invite.ics', requireAuth, asyncRoute(async (req, res) => {
+        const r = await db.getAsync(`SELECT * FROM booking_requests WHERE id = ? AND owner_id = ? AND status = 'accepted'`, [req.params.id, req.userId]);
+        if (!r) return res.status(404).json({ error: 'Booking not found.' });
+        const owner = await db.getAsync(`SELECT name, bookingPrefs FROM users WHERE id = ?`, [req.userId]);
+        const ics = buildIcs([{
+            uid: `booking-${r.id}-${new Date(r.createdAt || r.startISO).getTime() || r.id}`,
+            summary: `${owner.name} and ${r.name}`, startISO: r.startISO, endISO: r.endISO,
+            location: readPrefs(owner.bookingPrefs).location, description: r.note
+        }]);
+        res.set('Content-Type', 'text/calendar; charset=utf-8');
+        res.set('Content-Disposition', `attachment; filename="booking-${r.id}.ics"`);
+        res.send(ics);
+    }));
+
+    app.post('/api/booking-requests/:id/cancel', requireAuth, asyncRoute(async (req, res) => {
+        const r = await db.getAsync(`SELECT * FROM booking_requests WHERE id = ? AND owner_id = ? AND status = 'accepted'`, [req.params.id, req.userId]);
+        if (!r) return res.status(404).json({ error: 'Booking not found.' });
+        const change = await db.runAsync(`UPDATE booking_requests SET status = 'cancelled' WHERE id = ? AND status = 'accepted'`, [r.id]);
+        if (!change.changes) return res.status(404).json({ error: 'Booking not found.' });
+        await db.runAsync(`DELETE FROM imported_events WHERE user_id = ? AND source = ?`, [req.userId, 'booking:' + r.id]);
+        res.json({
+            message: `Cancelled. ${r.name} isn't told automatically.`,
+            status: 'cancelled', id: r.id, name: r.name, email: r.email, startISO: r.startISO, endISO: r.endISO
+        });
     }));
 
     app.post('/api/booking-requests/:id/respond', requireAuth, asyncRoute(async (req, res) => {
@@ -100,9 +142,10 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
                 [req.userId, 'Booked: ' + r.name, r.startISO, r.endISO, 'booking:' + r.id]);
         }
         // BusyBee sends no email itself; the app offers a pre-written one.
+        const { location } = await myPrefs(req.userId);
         res.json({
             message: response === 'accepted' ? `Booked with ${r.name}. They aren't told automatically.` : `Declined. ${r.name} isn't told automatically.`,
-            status: response, name: r.name, email: r.email, startISO: r.startISO, endISO: r.endISO
+            status: response, id: r.id, name: r.name, email: r.email, startISO: r.startISO, endISO: r.endISO, location
         });
     }));
 
@@ -115,12 +158,16 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         const owner = await ownerByToken(req.params.token);
         if (!owner) return res.status(404).json({ error: 'This booking link is not active.' });
         const loaded = await loadUserModel(owner.id);
-        const prefs = ownerPrefs(req.query);
+        const prefs = readPrefs(owner.bookingPrefs);
+        const asked = parseInt(req.query.duration, 10);
+        const durationMin = prefs.durations.includes(asked) ? asked : prefs.durations.includes(30) ? 30 : prefs.durations[0];
+        const days = clampInt(req.query.days, prefs.daysAhead, 1, prefs.daysAhead);
         const pending = await pendingFor(owner.id);
-        const slots = bookableSlots(loaded.user, prefs)
+        const slots = bookableSlots(loaded.user, prefs, durationMin, days)
             .filter(s => !overlaps(pending, s.start, s.end))
             .map(s => ({ startISO: new Date(s.start).toISOString(), endISO: new Date(s.end).toISOString() }));
-        res.json({ name: owner.name, timezone: loaded.user.timezone, durations: DURATIONS, durationMin: prefs.durationMin, slots });
+        // "location" stays private until a booking is confirmed.
+        res.json({ name: owner.name, timezone: loaded.user.timezone, durations: prefs.durations, durationMin, days, message: prefs.message, slots });
     }));
 
     app.post('/api/public/:token/request', requestLimiter, asyncRoute(async (req, res) => {
@@ -139,12 +186,15 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         // The slot must still be one the owner would actually offer: inside
         // the notice period and daily window, and free of anything busy.
         const loaded = await loadUserModel(owner.id);
-        const prefs = ownerPrefs({ duration: durationMin });
-        const minStart = Date.now() + 2 * 3600000;
-        const maxStart = Date.now() + 22 * DAY_MS; // the page offers at most 21 days
-        const free = start.getTime() >= minStart && start.getTime() <= maxStart && findCommonSlots([loaded.user], {
+        // Read again: the owner may have changed the page since the visitor opened it.
+        const prefs = readPrefs((await ownerByToken(req.params.token) || owner).bookingPrefs);
+        const minStart = Date.now() + prefs.noticeHours * HOUR_MS;
+        const maxStart = minStart + (prefs.daysAhead + 1) * DAY_MS;
+        const offered = prefs.durations.includes(durationMin) && start.getTime() >= minStart && start.getTime() <= maxStart &&
+            bookableDay(start.getTime(), loaded.user.timezone, prefs);
+        const free = offered && findCommonSlots([loaded.user], {
             fromMs: start.getTime(), toMs: start.getTime() + durationMin * 60000, durationMin,
-            windowStartMin: prefs.winStart, windowEndMin: prefs.winEnd
+            windowStartMin: prefs.startMin, windowEndMin: prefs.endMin
         });
         if (!free || free.length !== 1) {
             return res.status(409).json({ error: 'That time is no longer available - please pick another.' });
