@@ -399,7 +399,7 @@ function planWith(friendId) {
 async function loadBooking() {
     const box = $('bookingBox');
     try {
-        const [{ token, prefs }, { requests, upcoming }] = await Promise.all([apiFetch('/api/booking-link'), apiFetch('/api/booking-requests')]);
+        const [{ token, prefs, calendarGap }, { requests, upcoming }] = await Promise.all([apiFetch('/api/booking-link'), apiFetch('/api/booking-requests')]);
         Plan.upcoming = upcoming || [];
         const url = token ? `${API_BASE}/book/${token}` : '';
         const reqHtml = requests.map(r => `
@@ -408,7 +408,7 @@ async function loadBooking() {
                 <div class="plan-when">${esc(fmtDay(r.startISO, myTz()))} · ${esc(fmtClock(r.startISO, myTz()))} – ${esc(fmtClock(r.endISO, myTz()))}</div>
                 ${r.note ? `<div class="plan-note-text">${esc(r.note)}</div>` : ''}
                 ${r.conflict ? '<div class="plan-conflict">⚠ Overlaps something on your calendar</div>' : ''}
-                <div class="plan-actions"><button class="btn-sm" data-bk="${r.id}" data-bkresp="accepted">Accept</button> <button class="btn-sm ghost" data-bk="${r.id}" data-bkresp="declined">Decline</button></div>
+                <div class="plan-actions"><button class="btn-sm" data-bk="${r.id}" data-bkresp="accepted"${r.conflict ? ' data-bkclash="1"' : ''}>Accept</button> <button class="btn-sm ghost" data-bk="${r.id}" data-bkresp="declined">Decline</button></div>
             </div>`).join('');
         Plan.pendingBookings = requests.length; updateBadge();
         if (Plan.seenBk) requests.filter(r => !Plan.seenBk.has(r.id)).forEach(r => notify('Booking request', r.name + ' wants a time with you'));
@@ -441,11 +441,18 @@ async function loadBooking() {
                 <div class="panel-row" style="margin-top:8px;"><button class="btn-sm" data-bkcopy="1">Copy link</button>
                 <button class="btn-sm ghost" data-bknew="1">New link</button><button class="btn-sm ghost" data-bkoff="1">Turn off</button></div>`
               : `<button class="btn-sm" data-bknew="1">Create my booking link</button>`}
+            ${calendarGap ? `<div class="plan-conflict">⚠ ${esc(gapText(calendarGap))}</div>` : ''}
             ${token && reach ? `<p class="panel-hint" style="margin:8px 0 0;">${esc(reach)}</p>` : ''}
             <div id="bookMsg" class="inline-msg" hidden></div>
         </div>`;
         renderBookingSettings(token ? prefs : null);
     } catch (err) { box.innerHTML = ''; }
+}
+
+function gapText(gap) {
+    const until = gap.lastEventISO && new Date(gap.lastEventISO).toLocaleDateString('en-US', { timeZone: myTz(), month: 'short', day: 'numeric', year: 'numeric' });
+    return (until ? `Your calendar has nothing after ${until}` : 'Your calendar and routine are empty') +
+        ', so visitors see all your booking hours as free. Import a fresh .ics on the Calendar tab.';
 }
 
 // ------------------------------------------------------------------ booking page settings
@@ -576,6 +583,7 @@ async function onBookingClick(e) {
             await loadBooking();
             if (typeof refreshMyStatus === 'function') refreshMyStatus();
         } else if (t.dataset.bkresp) {
+            if (t.dataset.bkclash && !tapAgain(t, 'Tap again to double-book')) return;
             const r = await apiFetch(`/api/booking-requests/${t.dataset.bk}/respond`, { method: 'POST', body: JSON.stringify({ response: t.dataset.bkresp }) });
             Plan.bookNotice = r; // stays put through the 30s refresh
             await loadBooking();

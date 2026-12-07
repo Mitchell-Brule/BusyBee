@@ -693,9 +693,19 @@ app.post('/api/events', requireAuth, asyncRoute(async (req, res) => {
 }));
 
 app.delete('/api/events/:id', requireAuth, asyncRoute(async (req, res) => {
-    const result = await db.runAsync(`DELETE FROM imported_events WHERE id = ? AND user_id = ?`, [req.params.id, req.userId]);
-    if (result.changes === 0) return res.status(404).json({ error: 'Event not found.' });
-    res.json({ message: 'Deleted.' });
+    const event = await db.getAsync(`SELECT source FROM imported_events WHERE id = ? AND user_id = ?`, [req.params.id, req.userId]);
+    if (!event) return res.status(404).json({ error: 'Event not found.' });
+    if (/^plan:/.test(event.source)) return res.status(400).json({ error: 'Manage plans from the Plan tab.' });
+    await db.runAsync(`DELETE FROM imported_events WHERE id = ? AND user_id = ?`, [req.params.id, req.userId]);
+
+    // Deleting a booking here must cancel it too, or it stays under "Upcoming"
+    // while the same time is offered to the next visitor.
+    const booking = /^booking:/.test(event.source) && await db.getAsync(
+        `SELECT id, name, email, startISO, endISO FROM booking_requests WHERE id = ? AND owner_id = ? AND status = 'accepted' AND endISO > ?`,
+        [event.source.slice('booking:'.length), req.userId, new Date().toISOString()]);
+    if (!booking) return res.json({ message: 'Deleted.' });
+    await db.runAsync(`UPDATE booking_requests SET status = 'cancelled' WHERE id = ?`, [booking.id]);
+    res.json({ message: `Booking cancelled. ${booking.name} isn't told automatically - there's an email link on the Plan tab.`, status: 'cancelled', ...booking });
 }));
 
 require('./scheduleRoutes')(app, { db, requireAuth, asyncRoute, loadUserModel });

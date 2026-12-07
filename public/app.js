@@ -722,11 +722,16 @@ function showDayDetail(dateString, events) {
     box.querySelectorAll('[data-del-event]').forEach(btn => {
         btn.onclick = async () => {
             if (!tapAgain(btn, 'Delete?')) return;
-            await apiFetch('/api/events/' + btn.dataset.delEvent, { method: 'DELETE' });
+            const gone = await apiFetch('/api/events/' + btn.dataset.delEvent, { method: 'DELETE' });
             await fetchImportedEvents();
             renderCalendarSources();
             refreshMyStatus();
             showDayDetail(dateString, eventsOn(dateString));
+            if (gone.status === 'cancelled') {
+                box.insertAdjacentHTML('beforeend', `<div class="inline-msg success">${escHtml(gone.message)}</div>`);
+                Plan.bookNotice = gone;
+                loadBooking();
+            }
         };
     });
 }

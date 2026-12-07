@@ -58,12 +58,26 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         return db.allAsync(`SELECT startISO, endISO FROM booking_requests WHERE owner_id = ? AND status = 'pending' AND endISO > ?`,
             [ownerId, new Date().toISOString()]);
     }
+    // Held with the owner's grace periods, as it will be once accepted.
+    const held = (list, user) => list.map(p => ({
+        startISO: new Date(Date.parse(p.startISO) - (user.bufferBefore || 0) * 60000).toISOString(),
+        endISO: new Date(Date.parse(p.endISO) + (user.bufferAfter || 0) * 60000).toISOString()
+    }));
+    // An old or empty calendar makes every slot look free. Null when all is well;
+    // someone who runs on a weekly routine alone has nothing to be warned about.
+    async function calendarGap(ownerId) {
+        const cal = await db.getAsync(`SELECT MAX(endISO) AS last FROM imported_events
+            WHERE user_id = ? AND source NOT LIKE 'plan:%' AND source NOT LIKE 'booking:%'`, [ownerId]);
+        if (cal.last && cal.last > new Date().toISOString()) return null;
+        if (!cal.last && (await db.getAsync(`SELECT COUNT(*) AS n FROM custom_blocks WHERE user_id = ? AND enabled = 1`, [ownerId])).n) return null;
+        return { lastEventISO: cal.last || null };
+    }
     const overlaps = (list, startMs, endMs) => list.some(p => Date.parse(p.startISO) < endMs && Date.parse(p.endISO) > startMs);
 
     // ---- owner: manage link ---------------------------------------------------
     app.get('/api/booking-link', requireAuth, asyncRoute(async (req, res) => {
         const row = await db.getAsync(`SELECT shareToken, bookingPrefs FROM users WHERE id = ?`, [req.userId]);
-        res.json({ token: row && row.shareToken ? row.shareToken : null, prefs: readPrefs(row && row.bookingPrefs) });
+        res.json({ token: row && row.shareToken ? row.shareToken : null, prefs: readPrefs(row && row.bookingPrefs), calendarGap: await calendarGap(req.userId) });
     }));
     app.put('/api/booking-settings', requireAuth, asyncRoute(async (req, res) => {
         const { prefs, error } = checkPrefs(req.body);
@@ -162,7 +176,7 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         const asked = parseInt(req.query.duration, 10);
         const durationMin = prefs.durations.includes(asked) ? asked : prefs.durations.includes(30) ? 30 : prefs.durations[0];
         const days = clampInt(req.query.days, prefs.daysAhead, 1, prefs.daysAhead);
-        const pending = await pendingFor(owner.id);
+        const pending = held(await pendingFor(owner.id), loaded.user);
         const slots = bookableSlots(loaded.user, prefs, durationMin, days)
             .filter(s => !overlaps(pending, s.start, s.end))
             .map(s => ({ startISO: new Date(s.start).toISOString(), endISO: new Date(s.end).toISOString() }));
@@ -205,7 +219,7 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         const waiting = await pendingFor(owner.id);
         // Stops a flood of made-up requests from burying (or blocking) a calendar.
         if (waiting.length >= 25) return res.status(429).json({ error: `${owner.name} has too many unanswered requests right now - try again later.` });
-        if (overlaps(waiting, start.getTime(), endMs)) {
+        if (overlaps(held(waiting, loaded.user), start.getTime(), endMs)) {
             return res.status(409).json({ error: 'Someone just requested that time - please pick another.' });
         }
 

@@ -442,3 +442,4 @@ body.is-webapp .view {
 .bk-ticks { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: -4px; }
 .bk-tick { display: inline-flex; align-items: center; gap: 4px; font-size: 0.82em; cursor: pointer; }
 .plan-actions a.btn-sm { text-decoration: none; display: inline-flex; align-items: center; }
+#bookUrl { width: 100%; box-sizing: border-box; }

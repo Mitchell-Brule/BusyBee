@@ -178,6 +178,47 @@ const local = (iso) => {
             assert.strictEqual((await api('GET', '/api/booking-requests', owner.token)).json.upcoming.length, 0);
         });
 
+        // A second owner with default settings and grace periods (15 before, 30 after).
+        const solo = await mk('solo@t.com', 'Solo');
+        const soloLink = (await api('POST', '/api/booking-link', solo.token)).json.token;
+        const soloSlots = async () => (await api('GET', `/api/public/${soloLink}/slots?duration=30`)).json.slots.map(s => s.startISO);
+        const soloAsk = (startISO, email) => api('POST', `/api/public/${soloLink}/request`, null, { name: 'Pat', email, startISO, durationMin: 30 });
+        const shift = (iso, min) => new Date(Date.parse(iso) + min * 60000).toISOString();
+
+        let noon;
+        await t('an unanswered request keeps its grace period free, like a confirmed one', async () => {
+            noon = (await soloSlots()).find(s => local(s).min === 720 && Date.parse(s) > Date.now() + 3 * DAY);
+            assert.strictEqual((await soloAsk(noon, 'first@x.com')).status, 200);
+            const left = await soloSlots();
+            assert.ok(!left.includes(shift(noon, 30)), 'the half hour right after it was still offered');
+            assert.ok(!left.includes(shift(noon, -30)), 'the half hour right before it was still offered');
+            assert.ok(left.includes(shift(noon, 60)) && left.includes(shift(noon, -60)), 'too much was blocked');
+            assert.strictEqual((await soloAsk(shift(noon, 30), 'second@x.com')).status, 409);
+        });
+
+        await t('deleting a booking from the calendar cancels the booking too', async () => {
+            const [req] = (await api('GET', '/api/booking-requests', solo.token)).json.requests;
+            await api('POST', `/api/booking-requests/${req.id}/respond`, solo.token, { response: 'accepted' });
+            const ev = (await api('GET', '/api/my-events', solo.token)).json.events.find(e => e.source === 'booking:' + req.id);
+            assert.strictEqual((await api('DELETE', `/api/events/${ev.id}`, other.token)).status, 404);
+            const r = await api('DELETE', `/api/events/${ev.id}`, solo.token);
+            assert.strictEqual(r.status, 200);
+            assert.deepStrictEqual([r.json.status, r.json.email], ['cancelled', 'first@x.com']);
+            assert.strictEqual((await api('GET', '/api/booking-requests', solo.token)).json.upcoming.length, 0, 'still listed as upcoming');
+            assert.ok((await soloSlots()).includes(noon));
+        });
+
+        await t('the owner is told when the calendar behind the booking page has nothing ahead', async () => {
+            const gap = async () => (await api('GET', '/api/booking-link', solo.token)).json.calendarGap;
+            assert.deepStrictEqual(await gap(), { lastEventISO: null }, 'nothing at all');
+            const add = (startISO, endISO) => api('POST', '/api/events', solo.token, { summary: 'Class', startISO, endISO });
+            await add('2026-01-05T18:00:00Z', '2026-01-05T19:00:00Z');
+            await api('POST', '/api/blocks', solo.token, { type: 'sleep', label: 'Sleep', startMinutes: 1380, endMinutes: 420, days: ['Mon'] });
+            assert.deepStrictEqual(await gap(), { lastEventISO: '2026-01-05T19:00:00.000Z' }, 'old calendar');
+            await add(new Date(Date.now() + 5 * DAY).toISOString(), new Date(Date.now() + 5 * DAY + HOUR).toISOString());
+            assert.strictEqual(await gap(), null);
+        });
+
         await t('a changed setting applies to a visitor who already has the page open', async () => {
             await api('PUT', '/api/booking-settings', owner.token, { ...prefs, days: [1] });
             assert.strictEqual((await ask(slots[0].startISO, 45, 'late@x.com')).status, 409);
