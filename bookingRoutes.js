@@ -9,14 +9,23 @@ const { cleanText, isEmail, parseDate } = require('./validate');
 const { DURATIONS, checkPrefs, readPrefs } = require('./bookingPrefs');
 const { buildIcs } = require('./ics');
 const { wallClock } = require('./tz');
+const { visitorNet, netTag, isThisComputer } = require('./access');
 
 const DAY_MS = 86400000;
 const HOUR_MS = 3600000;
+// Unanswered requests, so made-up ones cannot take over a calendar. One network
+// may hold a few, and only one once the queue is filling up, so reaching the
+// total takes many separate networks.
+const MAX_WAITING = 25;
+const PER_VISITOR = 3;
+const FILLING_UP = 10;
+const PER_VISITOR_DAY = 6;
 
-module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRoute, loadUserModel }) {
+module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRoute, loadUserModel, secret }) {
 
-    const publicLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false });
-    const requestLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false });
+    const limiter = (windowMs, max) => rateLimit({ windowMs, max, standardHeaders: true, legacyHeaders: false, keyGenerator: visitorNet });
+    const publicLimiter = limiter(60 * 1000, 60);
+    const requestLimiter = limiter(60 * 60 * 1000, 10);
 
     function clampInt(v, def, min, max) {
         const n = parseInt(v, 10);
@@ -55,7 +64,7 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
     }
     // Times somebody has already asked for and the owner hasn't answered.
     function pendingFor(ownerId) {
-        return db.allAsync(`SELECT startISO, endISO FROM booking_requests WHERE owner_id = ? AND status = 'pending' AND endISO > ?`,
+        return db.allAsync(`SELECT startISO, endISO, visitorNet FROM booking_requests WHERE owner_id = ? AND status = 'pending' AND endISO > ?`,
             [ownerId, new Date().toISOString()]);
     }
     // Held with the owner's grace periods, as it will be once accepted.
@@ -150,6 +159,12 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         // Queued with the visitors' requests: between "no longer pending" and
         // "on the calendar" the time would look free to one arriving then.
         const answered = await oneAtATime(req.userId, async () => {
+            // Double booking is allowed, but only when asked for: the list on
+            // screen can be out of date, so the check is made here and now.
+            if (response === 'accepted' && req.body.doubleBook !== true) {
+                const me = await loadUserModel(req.userId);
+                if (me && busyIntervals(me.user, Date.parse(r.startISO), Date.parse(r.endISO)).length) return 'clash';
+            }
             // "AND status = 'pending'": a double click must not book it twice.
             const change = await db.runAsync(`UPDATE booking_requests SET status = ? WHERE id = ? AND status = 'pending'`, [response, r.id]);
             if (change.changes && response === 'accepted') {
@@ -159,6 +174,7 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
             }
             return change.changes;
         });
+        if (answered === 'clash') return res.status(409).json({ error: 'That time overlaps something on your calendar.', conflict: true });
         if (!answered) return res.status(404).json({ error: 'Request not found.' });
         // BusyBee sends no email itself; the app offers a pre-written one.
         const { location } = await myPrefs(req.userId);
@@ -223,14 +239,22 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         const endMs = start.getTime() + durationMin * 60000;
         const waiting = await pendingFor(owner.id);
         // Stops a flood of made-up requests from burying (or blocking) a calendar.
-        if (waiting.length >= 25) return res.status(429).json({ error: `${owner.name} has too many unanswered requests right now - try again later.` });
+        const from = netTag(req, secret);
+        if (!isThisComputer(req)) {
+            const held = waiting.filter(w => w.visitorNet === from).length;
+            const today = await db.getAsync(`SELECT COUNT(*) AS n FROM booking_requests WHERE owner_id = ? AND visitorNet = ? AND createdAt > datetime('now', '-1 day')`, [owner.id, from]);
+            if (held >= (waiting.length < FILLING_UP ? PER_VISITOR : 1) || today.n >= PER_VISITOR_DAY) {
+                return res.status(429).json({ error: 'You already have requests waiting - wait for a reply.' });
+            }
+        }
+        if (waiting.length >= MAX_WAITING) return res.status(429).json({ error: `${owner.name} has too many unanswered requests right now - try again later.` });
         if (overlaps(held(waiting, loaded.user), start.getTime(), endMs)) {
             return res.status(409).json({ error: 'Someone just requested that time - please pick another.' });
         }
 
         await db.runAsync(
-            `INSERT INTO booking_requests (owner_id, name, email, note, startISO, endISO) VALUES (?, ?, ?, ?, ?, ?)`,
-            [owner.id, name, email, note, start.toISOString(), new Date(endMs).toISOString()]);
+            `INSERT INTO booking_requests (owner_id, name, email, note, startISO, endISO, visitorNet) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [owner.id, name, email, note, start.toISOString(), new Date(endMs).toISOString(), from]);
         res.json({ message: `Request sent to ${owner.name}. It isn't booked until they reply to ${email}.` });
         });
     }));

@@ -90,6 +90,9 @@ db.serialize(() => {
     FOREIGN KEY(friend_id) REFERENCES users(id)
   )`);
 
+    // What was typed to send a contact request (shown until it is accepted).
+    addColumnIfMissing('friends', 'asked TEXT');
+
     // Each imported .ics carries its own "source" label (e.g. its file
     // name) so uploading a second calendar layers on top instead of
     // replacing the first - re-uploading a given source only refreshes
@@ -163,6 +166,9 @@ db.serialize(() => {
     status TEXT DEFAULT 'pending',
     createdAt TEXT DEFAULT CURRENT_TIMESTAMP
   )`);
+
+    // Which network a request came from (a hash), to cap requests per visitor.
+    addColumnIfMissing('booking_requests', 'visitorNet TEXT');
 
     // --- Mutual friendships --------------------------------------------------
     // Friends used to be one-sided (anyone could add anyone). Now both sides

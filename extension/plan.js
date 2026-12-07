@@ -415,7 +415,7 @@ async function loadBooking() {
         Plan.seenBk = new Set(requests.map(r => r.id));
         const host = new URL(API_BASE).hostname;
         const reach = /^(localhost|127\.|\[::1\])/.test(host)
-            ? 'This link only opens on this computer. Other people can use it once BusyBee is hosted somewhere they can reach.'
+            ? 'This link only opens on this computer. To share it, see "Share your booking link" in the README.'
             : /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) ? 'This link only works for people on your Wi-Fi network.' : '';
         const note = Plan.bookNotice;
         const noteHtml = note ? `<div class="inline-msg success">${esc(note.message)} <a href="${esc(replyLink(note))}" target="_blank" rel="noopener">Email ${esc(note.name)}</a></div>` : '';
@@ -584,7 +584,16 @@ async function onBookingClick(e) {
             if (typeof refreshMyStatus === 'function') refreshMyStatus();
         } else if (t.dataset.bkresp) {
             if (t.dataset.bkclash && !tapAgain(t, 'Tap again to double-book')) return;
-            const r = await apiFetch(`/api/booking-requests/${t.dataset.bk}/respond`, { method: 'POST', body: JSON.stringify({ response: t.dataset.bkresp }) });
+            let r;
+            try {
+                r = await apiFetch(`/api/booking-requests/${t.dataset.bk}/respond`, { method: 'POST', body: JSON.stringify({ response: t.dataset.bkresp, doubleBook: !!t.dataset.bkclash }) });
+            } catch (err) {
+                if (!(err.data && err.data.conflict)) throw err;
+                // Something landed on the calendar since this list was drawn.
+                t.dataset.bkclash = '1';
+                tapAgain(t, 'Tap again to double-book');
+                return msg(err.message, 'error');
+            }
             Plan.bookNotice = r; // stays put through the 30s refresh
             await loadBooking();
             if (typeof refreshMyStatus === 'function') refreshMyStatus();

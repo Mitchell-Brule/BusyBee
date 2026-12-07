@@ -11,6 +11,7 @@ const { isValidTimeZone, effectiveZone } = require('./tz');
 const { parseCalendar } = require('./icsImport');
 const { cleanText, isEmail, parseDate } = require('./validate');
 const { readPrefs } = require('./bookingPrefs');
+const { zoneOf, isThisComputer, visitorNet, gate } = require('./access');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -20,7 +21,11 @@ if (!JWT_SECRET) {
     process.exit(1);
 }
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 3, fieldSize: 1000, parts: 5 } });
+
+// A tunnel on this computer may say who the visitor is; nothing else may.
+app.set('trust proxy', 'loopback');
+app.disable('x-powered-by');
 
 // Extension pages call this API cross-origin (chrome-extension://... ->
 // http://localhost:3000); the web app is same-origin. No other website open in
@@ -29,8 +34,13 @@ app.use(cors({ origin: (origin, done) => done(null, !origin || /^(chrome|moz)-ex
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer'); // booking tokens live in URLs
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
+    if (req.path.toLowerCase().startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
     next();
 });
+// Through a tunnel only the booking page answers, unless REMOTE_APP=1.
+app.use(gate({ remoteApp: process.env.REMOTE_APP === '1' }));
 app.use(express.json({ limit: '100kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -161,20 +171,34 @@ app.get('/api/status', (req, res) => {
 });
 
 // --- Accounts ------------------------------------------------------------
+const limiter = (options) => rateLimit({ standardHeaders: true, legacyHeaders: false, keyGenerator: visitorNet, ...options });
 // Slows down password guessing; successful logins don't count against it.
-const loginLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, max: 20, skipSuccessfulRequests: true,
-    standardHeaders: true, legacyHeaders: false,
-    message: { error: 'Too many failed attempts. Wait 15 minutes and try again.' }
+const tooMany = { error: 'Too many failed attempts. Wait 15 minutes and try again.' };
+const loginLimiter = limiter({ windowMs: 15 * 60 * 1000, max: 20, skipSuccessfulRequests: true, message: tooMany });
+// The same for one account guessed at from many addresses. This computer is
+// left out, so a stranger cannot lock the owner out of their own PC.
+const accountLimiter = limiter({
+    windowMs: 15 * 60 * 1000, max: 50, skipSuccessfulRequests: true, message: tooMany, skip: isThisComputer,
+    keyGenerator: (req) => String((req.body && req.body.email) || '').trim().toLowerCase().slice(0, 120)
 });
+// New accounts from other devices: a few per device, and a daily total.
+const noSignups = { error: 'Too many new accounts from the network. Try again later, or sign up on the computer running BusyBee.' };
+const signupLimiter = limiter({ windowMs: 60 * 60 * 1000, max: 5, message: noSignups, skip: isThisComputer });
+const signupTotal = limiter({ windowMs: 24 * 60 * 60 * 1000, max: 20, message: noSignups, skip: isThisComputer, keyGenerator: () => 'everyone' });
+function noInternetSignup(req, res, next) {
+    if (zoneOf(req) !== 'internet') return next();
+    res.status(403).json({ error: 'New accounts can only be made on the computer running BusyBee or its own network.' });
+}
 const signupsInProgress = new Set();
-// The server listens on the whole network (so a phone can reach it). Two
-// things are only for whoever is sitting at this computer: claiming the
-// original local profile, and the demo accounts with their published password.
+// The server listens on the whole network (so a phone can reach it). Three
+// things are only for whoever is sitting at this computer (see access.js):
+// claiming the original local profile, matching a contacts file, and the demo
+// accounts with their published password.
 const LOCAL_ONLY_IDS = ['user-2', 'user-3', 'user-4'];
-const isThisComputer = (req) => /^(::1|127\.|::ffff:127\.)/.test(req.socket.remoteAddress || '');
+// Compared against when there is no such account, so the answer takes as long.
+const NO_ACCOUNT_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
 
-app.post('/api/auth/signup', asyncRoute(async (req, res) => {
+app.post('/api/auth/signup', noInternetSignup, signupLimiter, signupTotal, asyncRoute(async (req, res) => {
     const { password, timezone } = req.body;
     const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const name = cleanText(req.body.name, 60);
@@ -192,7 +216,7 @@ app.post('/api/auth/signup', asyncRoute(async (req, res) => {
         const existing = await db.getAsync(`SELECT id FROM users WHERE lower(email) = ?`, [email]);
         if (existing) return res.status(409).json(taken);
 
-        const passwordHash = bcrypt.hashSync(password, 10);
+        const passwordHash = await bcrypt.hash(password, 10);
 
         // The app used to have one implicit local profile ("user-1") holding
         // real calendar/routine data, before accounts existed. The first real
@@ -220,17 +244,18 @@ app.post('/api/auth/signup', asyncRoute(async (req, res) => {
     }
 }));
 
-app.post('/api/auth/login', loginLimiter, asyncRoute(async (req, res) => {
+app.post('/api/auth/login', loginLimiter, accountLimiter, asyncRoute(async (req, res) => {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ error: 'Email and password are required.' });
 
     const row = await db.getAsync(`SELECT * FROM users WHERE lower(email) = ?`, [String(email).trim().toLowerCase()]);
-    if (!row || !row.passwordHash || !bcrypt.compareSync(String(password), row.passwordHash)) {
+    const matches = await bcrypt.compare(String(password), (row && row.passwordHash) || NO_ACCOUNT_HASH);
+    if (!row || !row.passwordHash || !matches) {
         return res.status(401).json({ error: 'Incorrect email or password.' });
     }
     // Judged by the stored password, not the text sent: a list ["busybee123"] and
     // some longer strings match the same hash.
-    if (LOCAL_ONLY_IDS.includes(row.id) && !isThisComputer(req) && bcrypt.compareSync('busybee123', row.passwordHash)) {
+    if (LOCAL_ONLY_IDS.includes(row.id) && !isThisComputer(req) && await bcrypt.compare('busybee123', row.passwordHash)) {
         return res.status(403).json({ error: 'Demo accounts only work on the computer running BusyBee.' });
     }
 
@@ -402,36 +427,65 @@ app.get('/api/friends', requireAuth, asyncRoute(async (req, res) => {
     res.json({ friends: friends.filter(Boolean) });
 }));
 
+// Asking is answered the same way whether or not anyone has that email or
+// number: nobody learns who is behind it until they accept.
+const MAX_WAITING = 50;
+// Rows of mine that stand for "asked, no account yet" - see below.
+const inviteKeys = (email, phone) => [email && 'invite:' + email.toLowerCase(), phone && 'invite:' + phoneMatchKey(phone)].filter(Boolean);
+async function dropInvites(me, otherId) {
+    const other = await db.getAsync(`SELECT email, phone FROM users WHERE id = ?`, [otherId]);
+    for (const key of other ? inviteKeys(other.email, other.phone) : []) {
+        await db.runAsync(`DELETE FROM friends WHERE user_id = ? AND friend_id = ?`, [me, key]);
+    }
+}
+
 app.post('/api/friends', requireAuth, asyncRoute(async (req, res) => {
     // Accepts either an email or a phone number in the same field, like
     // adding a contact by number or handle in a messaging app.
     const query = String(req.body.query || req.body.email || '').trim();
     if (!query) return res.status(400).json({ error: 'Enter an email or phone number.' });
 
-    let target;
+    let target, asked, inviteKey;
     if (isEmail(query)) {
-        target = await db.getAsync(`SELECT id, name FROM users WHERE lower(email) = ?`, [query.toLowerCase()]);
+        asked = query.toLowerCase();
+        inviteKey = 'invite:' + asked;
+        target = await db.getAsync(`SELECT id, name FROM users WHERE lower(email) = ?`, [asked]);
     } else {
-        const key = phoneMatchKey(query);
+        const key = query.length <= 30 && phoneMatchKey(query);
         if (!key) return res.status(400).json({ error: 'Enter a valid email or phone number.' });
+        asked = query;
+        inviteKey = 'invite:' + key;
         target = await db.getAsync(`SELECT id, name FROM users WHERE phone IS NOT NULL AND substr(replace(phone, '+', ''), -10) = ?`, [key]);
     }
+    if (target && target.id === req.userId) return res.status(400).json({ error: "That's your own account." });
+    if (target && await areFriends(db, req.userId, target.id)) return res.status(409).json({ error: 'Already in your contacts.' });
 
-    if (!target) return res.status(404).json({ error: `No BusyBee account found for "${query}".` });
-    if (target.id === req.userId) return res.status(400).json({ error: "That's your own account." });
-
-    try {
-        await db.runAsync(`INSERT INTO friends (user_id, friend_id) VALUES (?, ?)`, [req.userId, target.id]);
-    } catch (err) {
-        if (!/UNIQUE/.test(err.message)) throw err;
-        const connected = await areFriends(db, req.userId, target.id);
-        return res.status(409).json({ error: connected ? 'Already in your contacts.' : `You already sent ${target.name} a request - waiting for them to accept.` });
+    const add = (friendId) => db.runAsync(`INSERT OR IGNORE INTO friends (user_id, friend_id, asked) VALUES (?, ?, ?)`, [req.userId, friendId, asked]);
+    // They had already asked you, so their name is no news.
+    if (target && await db.getAsync(`SELECT 1 FROM friends WHERE user_id = ? AND friend_id = ?`, [target.id, req.userId])) {
+        await add(target.id);
+        await dropInvites(req.userId, target.id);
+        await dropInvites(target.id, req.userId);
+        return res.json({ pending: false, message: `${target.name} added! 🐝` });
     }
-    const mutual = await areFriends(db, req.userId, target.id);
-    res.json({
-        pending: !mutual,
-        message: mutual ? `${target.name} added! 🐝` : `Request sent to ${target.name}. They'll show up once they accept.`
-    });
+
+    const waiting = await db.getAsync(
+        `SELECT COUNT(*) AS n FROM friends f WHERE f.user_id = ?
+         AND NOT EXISTS (SELECT 1 FROM friends r WHERE r.user_id = f.friend_id AND r.friend_id = f.user_id)`, [req.userId]);
+    if (waiting.n >= MAX_WAITING) return res.status(429).json({ error: 'You have many unanswered requests - cancel some first.' });
+
+    if (!target) await add(inviteKey);
+    else {
+        await db.runAsync(`DELETE FROM friends WHERE user_id = ? AND friend_id = ?`, [req.userId, inviteKey]);
+        const added = await add(target.id);
+        // Already asked under their other address: list this one too, as it
+        // would be listed if nobody had it.
+        if (!added.changes) {
+            const same = await db.getAsync(`SELECT 1 FROM friends WHERE user_id = ? AND friend_id = ? AND asked = ?`, [req.userId, target.id, asked]);
+            if (!same) await add(inviteKey);
+        }
+    }
+    res.json({ pending: true, message: `Request sent. If ${asked} is on BusyBee, they'll show up once they accept.` });
 }));
 
 // Friend requests: someone added you but you have not added them back.
@@ -440,9 +494,12 @@ app.get('/api/friends/requests', requireAuth, asyncRoute(async (req, res) => {
         `SELECT u.id, u.name, u.email FROM friends f JOIN users u ON u.id = f.user_id
          WHERE f.friend_id = ? AND NOT EXISTS (SELECT 1 FROM friends r WHERE r.user_id = f.friend_id AND r.friend_id = f.user_id)`,
         [req.userId]);
+    // Listed by what you typed, under the row's own number, so a request to
+    // nobody looks like any other. Older rows have only the name.
     const outgoing = await db.allAsync(
-        `SELECT u.id, u.name FROM friends f JOIN users u ON u.id = f.friend_id
-         WHERE f.user_id = ? AND NOT EXISTS (SELECT 1 FROM friends r WHERE r.user_id = f.friend_id AND r.friend_id = f.user_id)`,
+        `SELECT 'req:' || f.id AS id, COALESCE(f.asked, u.name) AS name FROM friends f LEFT JOIN users u ON u.id = f.friend_id
+         WHERE f.user_id = ? AND (u.id IS NOT NULL OR f.friend_id LIKE 'invite:%')
+         AND NOT EXISTS (SELECT 1 FROM friends r WHERE r.user_id = f.friend_id AND r.friend_id = f.user_id)`,
         [req.userId]);
     res.json({ incoming, outgoing });
 }));
@@ -451,6 +508,8 @@ app.post('/api/friends/requests/:id/accept', requireAuth, asyncRoute(async (req,
     const pending = await db.getAsync(`SELECT 1 FROM friends WHERE user_id = ? AND friend_id = ?`, [req.params.id, req.userId]);
     if (!pending) return res.status(404).json({ error: 'No request from that person.' });
     await db.runAsync(`INSERT OR IGNORE INTO friends (user_id, friend_id) VALUES (?, ?)`, [req.userId, req.params.id]);
+    await dropInvites(req.userId, req.params.id);
+    await dropInvites(req.params.id, req.userId);
     res.json({ message: 'Connected! 🐝' });
 }));
 
@@ -460,6 +519,13 @@ app.delete('/api/friends/requests/:id', requireAuth, asyncRoute(async (req, res)
 }));
 
 app.delete('/api/friends/:friendId', requireAuth, asyncRoute(async (req, res) => {
+    // Cancelling a request that is still waiting.
+    const sent = /^req:(\d+)$/.exec(req.params.friendId);
+    if (sent) {
+        const gone = await db.runAsync(`DELETE FROM friends WHERE id = ? AND user_id = ?`, [sent[1], req.userId]);
+        if (!gone.changes) return res.status(404).json({ error: 'No such request.' });
+        return res.json({ message: 'Removed.' });
+    }
     // Unfriending (or cancelling a request) removes both directions.
     const result = await db.runAsync(`DELETE FROM friends WHERE user_id = ? AND friend_id = ?`, [req.userId, req.params.friendId]);
     await db.runAsync(`DELETE FROM friends WHERE user_id = ? AND friend_id = ?`, [req.params.friendId, req.userId]);
@@ -511,7 +577,13 @@ function parseVCard(text) {
 // numbers against real BusyBee accounts, and reports which of your
 // contacts are already on here - nothing is added automatically, and
 // nothing from the file is stored.
-app.post('/api/contacts/import', requireAuth, upload.single('contacts'), asyncRoute(async (req, res) => {
+// It answers "who is behind these addresses" in bulk, so only the owner of
+// this computer gets to ask.
+function contactsHereOnly(req, res, next) {
+    if (isThisComputer(req)) return next();
+    res.status(403).json({ error: 'Contact matching works only on the computer running BusyBee. Add people one at a time by email or phone.' });
+}
+app.post('/api/contacts/import', requireAuth, contactsHereOnly, upload.single('contacts'), asyncRoute(async (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
     const me = await db.getAsync(`SELECT lower(email) as email, phone FROM users WHERE id = ?`, [req.userId]);
@@ -709,7 +781,7 @@ app.delete('/api/events/:id', requireAuth, asyncRoute(async (req, res) => {
 }));
 
 require('./scheduleRoutes')(app, { db, requireAuth, asyncRoute, loadUserModel });
-require('./bookingRoutes')(app, { db, requireAuth, asyncRoute, loadUserModel });
+require('./bookingRoutes')(app, { db, requireAuth, asyncRoute, loadUserModel, secret: JWT_SECRET });
 
 // --- Dev helper ------------------------------------------------------------
 app.get('/api/test-engine', requireAuth, asyncRoute(async (req, res) => {

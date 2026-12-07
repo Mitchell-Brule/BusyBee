@@ -21,14 +21,23 @@ function textOf(v) {
 // Naming the zone in the text lets the parser get daylight saving right,
 // including inside repeating events.
 function pinFloatingTimes(text, userTz) {
+    const floating = /^(DTSTART|DTEND|EXDATE|RECURRENCE-ID)((?:;(?!TZID=)[^;:\r\n]+)*):(\d{8}T\d{6}(?:,\d{8}T\d{6})*)[ \t]*(?=\r?$)/i
+    // Only inside events: time-zone definitions use floating DTSTARTs too.
+    // One line at a time, so a made-up file full of unclosed events cannot
+    // tie up the server.
+    let inEvent = false
     return text
         .replace(/\r?\n[ \t]/g, '') // unfold long lines first
         // Windows/Outlook name the calendar library doesn't know yet.
         .replace(/(TZID[=:]"?)British Columbia Standard Time/gi, '$1America/Vancouver')
-        // Only inside events: time-zone definitions use floating DTSTARTs too.
-        .replace(/^BEGIN:VEVENT[\s\S]*?^END:VEVENT/gim, (event) => event.replace(
-            /^(DTSTART|DTEND|EXDATE|RECURRENCE-ID)((?:;(?!TZID=)[^;:\r\n]+)*):(\d{8}T\d{6}(?:,\d{8}T\d{6})*)[ \t]*(?=\r?$)/gim,
-            (_, prop, params, value) => `${prop};TZID=${userTz}${params}:${value}`))
+        .split('\n')
+        .map((line) => {
+            if (/^BEGIN:VEVENT/i.test(line)) inEvent = true
+            else if (/^END:VEVENT/i.test(line)) inEvent = false
+            else if (inEvent) return line.replace(floating, (_, prop, params, value) => `${prop};TZID=${userTz}${params}:${value}`)
+            return line
+        })
+        .join('\n')
 }
 
 // All-day entries are calendar dates, parsed as midnight in the server's zone;
