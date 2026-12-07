@@ -716,12 +716,12 @@ function showDayDetail(dateString, events) {
             return d.toDateString() === dateString ? time : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + time;
         };
         const start = when(ev.startISO), end = when(ev.endISO);
-        const del = (ev.source === 'manual' || ev.source.startsWith('booking:')) ? `<button class="remove-btn" style="width:18px;height:18px;flex-shrink:0;" data-del-event="${ev.id}"><svg class="icon" style="width:11px;height:11px;" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>` : '';
+        const del = (ev.source === 'manual' || ev.source.startsWith('booking:')) ? `<button class="remove-btn" style="width:18px;height:18px;flex-shrink:0;" data-del-event="${ev.id}"${ev.source.startsWith('booking:') && new Date(ev.endISO) > new Date() ? ' data-booked="1"' : ''}><svg class="icon" style="width:11px;height:11px;" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>` : '';
         return `<div class="cal-event"><span>${escHtml(ev.summary)} <span class="cal-event-source">— ${escHtml(sourceName(ev.source))}</span></span><span class="row-meta">${start}–${end}</span>${del}</div>`;
     }).join('');
     box.querySelectorAll('[data-del-event]').forEach(btn => {
         btn.onclick = async () => {
-            if (!tapAgain(btn, 'Delete?')) return;
+            if (!tapAgain(btn, btn.dataset.booked ? 'Cancel booking?' : 'Delete?')) return;
             const gone = await apiFetch('/api/events/' + btn.dataset.delEvent, { method: 'DELETE' });
             await fetchImportedEvents();
             renderCalendarSources();

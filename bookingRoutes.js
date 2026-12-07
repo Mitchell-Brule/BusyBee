@@ -147,14 +147,19 @@ module.exports = function registerBookingRoutes(app, { db, requireAuth, asyncRou
         const r = await db.getAsync(`SELECT * FROM booking_requests WHERE id = ? AND owner_id = ? AND status = 'pending'`, [req.params.id, req.userId]);
         if (!r) return res.status(404).json({ error: 'Request not found.' });
         if (response === 'accepted' && Date.parse(r.endISO) <= Date.now()) return res.status(409).json({ error: 'That time has already passed.' });
-        // "AND status = 'pending'": a double click must not book it twice.
-        const change = await db.runAsync(`UPDATE booking_requests SET status = ? WHERE id = ? AND status = 'pending'`, [response, r.id]);
-        if (!change.changes) return res.status(404).json({ error: 'Request not found.' });
-        if (response === 'accepted') {
-            await db.runAsync(
-                `INSERT INTO imported_events (user_id, summary, startISO, endISO, source) VALUES (?, ?, ?, ?, ?)`,
-                [req.userId, 'Booked: ' + r.name, r.startISO, r.endISO, 'booking:' + r.id]);
-        }
+        // Queued with the visitors' requests: between "no longer pending" and
+        // "on the calendar" the time would look free to one arriving then.
+        const answered = await oneAtATime(req.userId, async () => {
+            // "AND status = 'pending'": a double click must not book it twice.
+            const change = await db.runAsync(`UPDATE booking_requests SET status = ? WHERE id = ? AND status = 'pending'`, [response, r.id]);
+            if (change.changes && response === 'accepted') {
+                await db.runAsync(
+                    `INSERT INTO imported_events (user_id, summary, startISO, endISO, source) VALUES (?, ?, ?, ?, ?)`,
+                    [req.userId, 'Booked: ' + r.name, r.startISO, r.endISO, 'booking:' + r.id]);
+            }
+            return change.changes;
+        });
+        if (!answered) return res.status(404).json({ error: 'Request not found.' });
         // BusyBee sends no email itself; the app offers a pre-written one.
         const { location } = await myPrefs(req.userId);
         res.json({
