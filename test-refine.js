@@ -133,6 +133,15 @@ function loadUi(responses) {
         assert.deepStrictEqual(out, ['2026-01-05T18:00', '2026-10-19T17:00', '2026-11-16T17:00', '2026-12-07T17:00', '2026-12-08T17:00']);
     });
 
+    await t('calendar import: an Outlook "Pacific Standard Time" file for a BC owner is flagged, other files are not', async () => {
+        const { parseCalendar } = appRequire('icsImport.js');
+        const ev = (zone) => ['SUMMARY:Class', 'DTSTART;TZID=' + zone + ':20261207T140000', 'DURATION:PT1H'];
+        const now = Date.parse('2026-12-01T00:00:00Z');
+        assert.strictEqual(parseCalendar(calendar(ev('Pacific Standard Time')), 'America/Vancouver', now).pacificNamed, true);
+        assert.strictEqual(parseCalendar(calendar(ev('America/Vancouver')), 'America/Vancouver', now).pacificNamed, false);
+        assert.strictEqual(parseCalendar(calendar(ev('Pacific Standard Time')), 'America/Los_Angeles', now).pacificNamed, false);
+    });
+
     await t('calendar import: one bad entry does not sink the file; time-zone definitions are left alone', async () => {
         const { parseCalendar } = appRequire('icsImport.js');
         const zone = ['BEGIN:VCALENDAR', 'BEGIN:VTIMEZONE', 'TZID:Customized Time Zone', 'BEGIN:STANDARD', 'TZOFFSETFROM:-0800', 'TZOFFSETTO:-0800', 'DTSTART:19700101T000000', 'END:STANDARD', 'END:VTIMEZONE',

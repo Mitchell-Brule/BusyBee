@@ -3,7 +3,7 @@
 // occurrences, all-day and "floating" times, and skips entries the calendar
 // itself marks as cancelled or free.
 const ical = require('node-ical')
-const { wallToUtc, correctLibraryInstant } = require('./tz')
+const { wallToUtc, correctLibraryInstant, isBcZone } = require('./tz')
 
 const DAY_MS = 86400000
 const PAST_DAYS = 60       // repeating events are expanded this far back...
@@ -106,7 +106,10 @@ function parseCalendar(text, userTz, now = Date.now()) {
     }
     // Nothing readable at all: report failure so an earlier import survives.
     if (truncated && !events.length) return null
-    return { events, truncated }
+    // Outlook names US and BC Pacific time alike. A file that carries its own old clock-change rule for that name
+    // puts BC winter times an hour late, and we cannot tell a BC class from a Seattle meeting: say so, don't guess.
+    const pacificNamed = isBcZone(userTz) && /TZID[=:]"?Pacific (Standard|Daylight) Time/i.test(text)
+    return { events, truncated, pacificNamed }
 }
 
 module.exports = { parseCalendar }

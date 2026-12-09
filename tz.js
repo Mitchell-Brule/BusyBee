@@ -84,4 +84,4 @@ function dayNumber(ms, tz) {
     return Math.floor(wallClock(ms, tz) / DAY_MS)
 }
 
-module.exports = { DAY_MS, isValidTimeZone, effectiveZone, correctLibraryInstant, wallClock, offsetMs, wallToUtc, dayNumber }
+module.exports = { DAY_MS, isBcZone, isValidTimeZone, effectiveZone, correctLibraryInstant, wallClock, offsetMs, wallToUtc, dayNumber }

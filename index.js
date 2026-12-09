@@ -719,7 +719,8 @@ app.post('/api/upload-ics', requireAuth, upload.single('calendar'), asyncRoute(a
     await new Promise((resolve, reject) => stmt.finalize(err => err ? reject(err) : resolve()));
 
     const note = parsed.truncated ? ' Some entries could not be read or were too large to include.' : '';
-    res.json({ message: `Imported ${parsed.events.length} events from "${source}".${note}` });
+    const zoneNote = parsed.pacificNamed ? ' This file names the time zone "Pacific Standard Time", which Outlook also uses for Seattle and Los Angeles: check one winter class time. If it is an hour late, tell me.' : '';
+    res.json({ message: `Imported ${parsed.events.length} events from "${source}".${note}${zoneNote}` });
 }));
 
 app.get('/api/my-events', requireAuth, (req, res) => {
