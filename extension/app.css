@@ -261,6 +261,9 @@ a { color: var(--accent); }
 .cal-detail { margin-top: 10px; background: var(--gray-50); border-radius: var(--radius-sm); padding: 11px; font-size: 0.81em; min-height: 34px; }
 .cal-event { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--border); gap: 8px; }
 .cal-event:last-child { border-bottom: none; }
+.cal-event > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.cal-event .row-meta, .cal-event .remove-btn { flex-shrink: 0; }
+.cal-event .remove-btn { min-width: 32px; min-height: 32px; }
 .cal-event-source { font-size: 0.85em; color: var(--text-faint); }
 
 .add-event-form { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
