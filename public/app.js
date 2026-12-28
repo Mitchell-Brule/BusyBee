@@ -280,10 +280,11 @@ function wireAppChrome() {
         if (e.target.files.length) label.innerText = e.target.files[0].name;
     });
 
-    document.getElementById('uploadBtn').onclick = uploadCalendar;
     document.getElementById('calendarFile').addEventListener('change', (e) => {
         const label = document.querySelector('label[for="calendarFile"]');
-        if (e.target.files.length) label.innerText = e.target.files[0].name;
+        if (!e.target.files.length) return;
+        label.innerText = e.target.files[0].name;
+        uploadCalendar(); // picking the file is the whole action
     });
     // Move from the 1st: "31 January plus a month" would land in March.
     const showMonth = (step) => { currentNavDate.setMonth(currentNavDate.getMonth() + step, 1); renderCalendarGrid(); };
@@ -503,7 +504,11 @@ async function addFriend() {
     const input = document.getElementById('addFriendEmail');
     const msg = document.getElementById('addFriendMsg');
     const query = input.value.trim();
-    if (!query) return;
+    if (!query) {
+        msg.hidden = false; msg.className = 'inline-msg error'; msg.innerText = 'Type their email or phone number first.';
+        input.focus();
+        return;
+    }
 
     msg.hidden = false; msg.className = 'inline-msg'; msg.innerText = 'Adding…';
     try {
@@ -605,6 +610,9 @@ async function uploadCalendar() {
     } catch (err) {
         msg.className = 'inline-msg error'; msg.innerText = err.message;
     }
+    // ready for the next file, including the same one again
+    fileInput.value = '';
+    document.querySelector('label[for="calendarFile"]').innerText = 'Choose .ics file';
 }
 
 async function renderCalendarSources() {

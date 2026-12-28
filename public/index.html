@@ -50,7 +50,6 @@
             <div id="auth-error" class="field-error" hidden></div>
         </form>
 
-        <p class="auth-hint">Backend not running? Start it with <code>node index.js</code> in the BusyBee folder.</p>
     </div>
 
     <!-- ===================== MAIN APP ===================== -->
@@ -76,7 +75,7 @@
                 </div>
                 <div class="my-status-detail" id="myStatusDetail"></div>
             </div>
-            <span class="switch" id="dndSwitch" title="Do Not Disturb"></span>
+            <div class="dnd"><span class="switch" id="dndSwitch" title="Do Not Disturb"></span><span>Do not disturb</span></div>
         </section>
 
         <nav class="tabbar">
@@ -133,7 +132,6 @@
                 <div class="panel-row">
                     <label class="file-btn" for="calendarFile">Choose .ics file</label>
                     <input type="file" id="calendarFile" accept=".ics" hidden>
-                    <button id="uploadBtn" class="btn-sm">Import</button>
                 </div>
                 <div id="uploadMsg" class="inline-msg" hidden></div>
                 <div id="sourceList" class="source-list"></div>

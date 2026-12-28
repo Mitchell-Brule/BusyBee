@@ -197,7 +197,12 @@ function openProposeForm(i, presetStart, presetEnd) {
 async function sendPlan(i) {
     const holder = i === -1 ? $('heatForm') : $('sg-form-' + i);
     const title = holder.querySelector('.plan-title').value.trim();
-    if (!title) { holder.querySelector('.plan-title').focus(); return; }
+    holder.querySelector('.need-title')?.remove();
+    if (!title) {
+        holder.insertAdjacentHTML('beforeend', '<div class="inline-msg error need-title">Give the plan a name first.</div>');
+        holder.querySelector('.plan-title').focus();
+        return;
+    }
     const button = holder.querySelector('[data-sendplan]');
     if (button.disabled) return; // a double tap must not send two invites
     button.disabled = true;
