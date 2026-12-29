@@ -118,12 +118,28 @@ async function fetchCalendar(raw) {
 }
 
 // Swaps in a fresh copy of one calendar; other calendars are untouched.
-async function replaceSource(db, userId, source, events) {
-    await db.runAsync(`DELETE FROM imported_events WHERE user_id = ? AND source = ?`, [userId, source])
-    if (!events.length) return
-    const stmt = db.prepare(`INSERT INTO imported_events (user_id, summary, startISO, endISO, source) VALUES (?, ?, ?, ?, ?)`)
-    events.forEach(ev => stmt.run(userId, ev.summary, ev.startISO, ev.endISO, source))
-    await new Promise((resolve, reject) => stmt.finalize(err => err ? reject(err) : resolve()))
+// The new events go in first and the old ones come out only once all of them
+// are saved, so a failed write (full disk) never leaves the calendar empty.
+const replacing = new Map() // user + source -> promise, so two swaps never interleave
+
+function replaceSource(db, userId, source, events) {
+    const key = JSON.stringify([userId, source])
+    const next = (replacing.get(key) || Promise.resolve()).catch(() => {}).then(() => swap(db, userId, source, events))
+    replacing.set(key, next)
+    return next.finally(() => { if (replacing.get(key) === next) replacing.delete(key) })
+}
+
+async function swap(db, userId, source, events) {
+    const { last } = await db.getAsync(`SELECT COALESCE(MAX(id), 0) AS last FROM imported_events`)
+    let failed = null
+    if (events.length) {
+        const stmt = db.prepare(`INSERT INTO imported_events (user_id, summary, startISO, endISO, source) VALUES (?, ?, ?, ?, ?)`)
+        // Without a callback a failed insert is an 'error' event that stops the server.
+        events.forEach(ev => stmt.run([userId, ev.summary, ev.startISO, ev.endISO, source], (err) => { failed = failed || err }))
+        await new Promise((resolve) => stmt.finalize(() => resolve()))
+    }
+    await db.runAsync(`DELETE FROM imported_events WHERE user_id = ? AND source = ? AND id ${failed ? '>' : '<='} ?`, [userId, source, last])
+    if (failed) throw failed
 }
 
 const running = new Map() // link id -> promise, so one link never syncs twice at once
@@ -139,8 +155,14 @@ async function doSync(db, id) {
     if (!link) return { ok: false, error: 'That link no longer exists.' }
     let parsed, error = null
     try {
-        parsed = parseCalendar(await fetchCalendar(link.url), link.timezone)
-        if (!parsed) error = "That address didn't return a calendar (.ics) file."
+        const text = await fetchCalendar(link.url)
+        // A dropped connection can look like the end of the file. Half a calendar
+        // would show the owner as free, so it must not replace a whole one.
+        if (/BEGIN:VCALENDAR/i.test(text) && !/END:VCALENDAR/i.test(text)) error = 'That calendar arrived incomplete.'
+        else {
+            parsed = parseCalendar(text, link.timezone)
+            if (!parsed) error = "That address didn't return a calendar (.ics) file."
+        }
     } catch (err) {
         if (!(err instanceof LinkError)) console.error('Calendar link sync failed:', err.message)
         error = err instanceof LinkError ? err.message : "Couldn't read that calendar."

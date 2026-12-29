@@ -7,7 +7,7 @@
     "scripts": {
         "start": "node index.js",
         "dev": "nodemon index.js",
-        "test": "node test.js && node test-scheduling.js && node test-api.js && node test-refine.js && node test-booking.js && node test-online.js && node test-links.js"
+        "test": "node test.js && node test-scheduling.js && node test-api.js && node test-refine.js && node test-booking.js && node test-online.js && node test-links.js && node test-review.js"
     },
     "keywords": [
         "availability",
