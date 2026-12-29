@@ -89,4 +89,4 @@ function gate({ remoteApp }) {
     }
 }
 
-module.exports = { zoneOf, isThisComputer, visitorNet, netTag, gate }
+module.exports = { zoneOf, isThisComputer, isNearby, visitorNet, netTag, gate }

@@ -9,6 +9,7 @@ const bcrypt = require('bcryptjs');
 const rateLimit = require('express-rate-limit');
 const { isValidTimeZone, effectiveZone } = require('./tz');
 const { parseCalendar } = require('./icsImport');
+const calendarLinks = require('./calendarLinks');
 const { cleanText, isEmail, parseDate } = require('./validate');
 const { readPrefs } = require('./bookingPrefs');
 const { zoneOf, isThisComputer, visitorNet, gate } = require('./access');
@@ -70,20 +71,29 @@ function phoneMatchKey(raw) {
     return digits.length >= 7 ? digits.slice(-10) : null;
 }
 
-function signToken(userId) {
-    return jwt.sign({ sub: userId }, JWT_SECRET, { expiresIn: '30d' });
+function signToken(userId, version = 0) {
+    return jwt.sign({ sub: userId, v: version }, JWT_SECRET, { expiresIn: '30d' });
 }
 
 function requireAuth(req, res, next) {
     const header = req.headers.authorization || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : null;
     if (!token) return res.status(401).json({ error: 'Not authenticated.' });
+    let session;
     try {
-        req.userId = jwt.verify(token, JWT_SECRET).sub;
-        next();
+        session = jwt.verify(token, JWT_SECRET);
     } catch (err) {
         return res.status(401).json({ error: 'Invalid or expired session.' });
     }
+    // Signed before the password was last changed: no longer good.
+    db.get(`SELECT sessionVersion FROM users WHERE id = ?`, [session.sub], (err, row) => {
+        if (err) return res.status(500).json({ error: 'Something went wrong on the server.' });
+        if (row && (row.sessionVersion || 0) !== (session.v || 0)) {
+            return res.status(401).json({ error: 'Invalid or expired session.' });
+        }
+        req.userId = session.sub;
+        next();
+    });
 }
 
 function asyncRoute(handler) {
@@ -238,7 +248,8 @@ app.post('/api/auth/signup', noInternetSignup, signupLimiter, signupTotal, async
                 [userId, name, email, passwordHash, timezone]);
         }
 
-        res.json({ token: signToken(userId), user: { id: userId, name, email, timezone, phone: null } });
+        const made = await db.getAsync(`SELECT sessionVersion FROM users WHERE id = ?`, [userId]);
+        res.json({ token: signToken(userId, made.sessionVersion || 0), user: { id: userId, name, email, timezone, phone: null } });
     } finally {
         signupsInProgress.delete(email);
     }
@@ -260,7 +271,7 @@ app.post('/api/auth/login', loginLimiter, accountLimiter, asyncRoute(async (req,
     }
 
     // phone included: Settings is filled from this, and saving it re-sends it.
-    res.json({ token: signToken(row.id), user: { id: row.id, name: row.name, email: row.email, timezone: row.timezone, phone: row.phone || null } });
+    res.json({ token: signToken(row.id, row.sessionVersion || 0), user: { id: row.id, name: row.name, email: row.email, timezone: row.timezone, phone: row.phone || null } });
 }));
 
 app.get('/api/auth/me', requireAuth, asyncRoute(async (req, res) => {
@@ -292,6 +303,21 @@ app.patch('/api/account', requireAuth, asyncRoute(async (req, res) => {
     values.push(req.userId);
     await db.runAsync(`UPDATE users SET ${fields.join(', ')} WHERE id = ?`, values);
     res.json({ message: 'Account updated.' });
+}));
+
+app.post('/api/account/password', requireAuth, loginLimiter, asyncRoute(async (req, res) => {
+    const current = String(req.body.current || '');
+    const next = req.body.next;
+    if (typeof next !== 'string' || next.length < 8) return res.status(400).json({ error: 'The new password must be at least 8 characters.' });
+    if (Buffer.byteLength(next) > 72) return res.status(400).json({ error: 'The new password is too long (72 characters max).' });
+    const row = await db.getAsync(`SELECT passwordHash, sessionVersion FROM users WHERE id = ?`, [req.userId]);
+    // 400, not 401: the session is fine, the app must not sign the user out.
+    if (!row || !row.passwordHash || !await bcrypt.compare(current, row.passwordHash)) {
+        return res.status(400).json({ error: 'Your current password is not right.' });
+    }
+    const version = (row.sessionVersion || 0) + 1;
+    await db.runAsync(`UPDATE users SET passwordHash = ?, sessionVersion = ? WHERE id = ?`, [await bcrypt.hash(next, 10), version, req.userId]);
+    res.json({ token: signToken(req.userId, version), message: 'Password changed. Other devices have been signed out.' });
 }));
 
 // Everything this account has put into BusyBee, as one file to keep.
@@ -694,6 +720,10 @@ app.post('/api/upload-ics', requireAuth, upload.single('calendar'), asyncRoute(a
     let source = cleanText(req.body.source || req.file.originalname.replace(/\.ics$/i, ''), 60) || 'Calendar';
     // These names belong to BusyBee's own entries; an upload must not replace them.
     if (/^(manual$|plan:|booking:)/i.test(source)) source = ('Calendar ' + source.replace(/:/g, ' ')).slice(0, 60);
+    // Nor a linked calendar, which the next refresh would overwrite again.
+    if (await db.getAsync(`SELECT 1 FROM calendar_links WHERE user_id = ? AND source = ?`, [req.userId, source])) {
+        source = source.slice(0, 53) + ' (file)';
+    }
 
     const me = await loadUserModel(req.userId);
     if (!me) return res.status(404).json({ error: 'User not found.' });
@@ -708,15 +738,11 @@ app.post('/api/upload-ics', requireAuth, upload.single('calendar'), asyncRoute(a
     // A broken file must not wipe the copy imported earlier.
     if (!parsed) return res.status(400).json({ error: "Couldn't read that as a calendar (.ics) file. Nothing was changed." });
 
-    await db.runAsync(`DELETE FROM imported_events WHERE user_id = ? AND source = ?`, [req.userId, source]);
+    await calendarLinks.replaceSource(db, req.userId, source, parsed.events);
 
     if (parsed.events.length === 0) {
         return res.json({ message: `"${source}" uploaded, but no busy events were found in it.` });
     }
-
-    const stmt = db.prepare(`INSERT INTO imported_events (user_id, summary, startISO, endISO, source) VALUES (?, ?, ?, ?, ?)`);
-    parsed.events.forEach(ev => stmt.run(req.userId, ev.summary, ev.startISO, ev.endISO, source));
-    await new Promise((resolve, reject) => stmt.finalize(err => err ? reject(err) : resolve()));
 
     const note = parsed.truncated ? ' Some entries could not be read or were too large to include.' : '';
     const zoneNote = parsed.pacificNamed ? ' This file names the time zone "Pacific Standard Time", which Outlook also uses for Seattle and Los Angeles: check one winter class time. If one is an hour late, tell the app owner.' : '';
@@ -737,8 +763,9 @@ app.get('/api/calendar-sources', requireAuth, asyncRoute(async (req, res) => {
     const rows = await db.allAsync(
         // Plans and bookings are managed on the Plan tab, not as calendars.
         `SELECT source, COUNT(*) as count FROM imported_events
-         WHERE user_id = ? AND source NOT LIKE 'plan:%' AND source NOT LIKE 'booking:%' GROUP BY source ORDER BY source ASC`,
-        [req.userId]
+         WHERE user_id = ? AND source NOT LIKE 'plan:%' AND source NOT LIKE 'booking:%'
+         AND source NOT IN (SELECT source FROM calendar_links WHERE user_id = ?) GROUP BY source ORDER BY source ASC`,
+        [req.userId, req.userId]
     );
     res.json({ sources: rows });
 }));
@@ -746,6 +773,7 @@ app.get('/api/calendar-sources', requireAuth, asyncRoute(async (req, res) => {
 app.delete('/api/calendar-sources/:source', requireAuth, asyncRoute(async (req, res) => {
     if (/^(plan|booking):/i.test(req.params.source)) return res.status(400).json({ error: 'Manage plans and bookings from the Plan tab.' });
     const result = await db.runAsync(`DELETE FROM imported_events WHERE user_id = ? AND source = ?`, [req.userId, req.params.source]);
+    await db.runAsync(`DELETE FROM calendar_links WHERE user_id = ? AND source = ?`, [req.userId, req.params.source]);
     if (result.changes === 0) return res.status(404).json({ error: 'No events from that source.' });
     res.json({ message: 'Removed.' });
 }));
@@ -781,6 +809,7 @@ app.delete('/api/events/:id', requireAuth, asyncRoute(async (req, res) => {
     res.json({ message: `Booking cancelled. ${booking.name} isn't told automatically - there's an email link on the Plan tab.`, status: 'cancelled', ...booking });
 }));
 
+calendarLinks.register(app, { db, requireAuth, asyncRoute, limiter });
 require('./scheduleRoutes')(app, { db, requireAuth, asyncRoute, loadUserModel });
 require('./bookingRoutes')(app, { db, requireAuth, asyncRoute, loadUserModel, secret: JWT_SECRET });
 

@@ -14,10 +14,16 @@ the first signup on the main DB adopts the legacy `user-1` profile).
 
 ## Tabs
 - **Contacts** – friend requests (both sides must agree before anyone sees anyone's status), live status of friends, "Plan something", "When are they free?".
-- **Calendar** – import .ics calendars, add one-off events.
+- **Calendar** – import .ics calendars or link them by address (below), add one-off events.
 - **Plan** – *Find a time* for any group (daily window applied in everyone's own time zone, tells you who is the bottleneck when nothing fits), *Heatmap* of who's free when (tap a green cell to propose), saved groups, one-off or weekly plans with accept/decline + conflict warnings, `.ics` download, and a public **booking link**.
-- **Week** – your own week as day bars (busy incl. grace periods, free hours per day).
+- **Week** – your own week as day bars (busy incl. grace periods, free hours per day), and **Copy my free times**: a text list to send someone who isn't on BusyBee.
 - **Settings** – account, default grace period, routine (with starter templates).
+
+## Linked calendars
+Calendar tab, **Link a calendar**: paste the private .ics address (Google "Secret address in iCal format", Outlook "Publish a calendar", or any `webcal://` link). It refreshes every 3 hours while the server runs, or on **Refresh**. If a refresh fails the last good copy stays. The address works like a password: it is stored in `busybee.db`, never sent back to the browser and left out of the data export. Only public https addresses are fetched.
+
+## Forgotten password
+Change it in Settings. Locked out: on the computer running BusyBee, `node reset-password.js you@example.com` prints a temporary one. Either way, other sessions are signed out.
 
 ## Booking page
 Plan tab, **Booking page settings**: days, hours, meeting lengths, notice, how far ahead, a welcome message and where you meet (sent only in confirmations). Until you save, it offers what it always did: any day, 9-6, next 10 days.
@@ -56,4 +62,4 @@ Imports expand repeating events from 60 days back to 400 days ahead, so re-impor
 `scheduleRoutes.js` find-time, heatmap, week, next-free, groups, plans, .ics · `bookingRoutes.js` booking link · `bookingPrefs.js` booking page settings ·
 `access.js` what this PC, the Wi-Fi and the internet may each reach ·
 `public/plan.js` Plan + Week UI (copied to `extension/`) · `ics.js` calendar writer ·
-`icsImport.js` calendar reader · `tz.js` time zones · `validate.js` input checks.
+`icsImport.js` calendar reader · `calendarLinks.js` linked calendars · `public/extras.js` their UI · `tz.js` time zones · `validate.js` input checks.

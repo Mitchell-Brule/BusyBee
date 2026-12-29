@@ -153,6 +153,47 @@ module.exports = function registerScheduleRoutes(app, { db, requireAuth, asyncRo
         res.json({ timezone: tz, days });
     }));
 
+    // ---- my free times as plain text, to paste into a message -------------------
+    // For people who don't use BusyBee. Times are rounded inwards to quarter
+    // hours so nothing busy is ever offered. No event titles.
+    app.get('/api/schedule/free-text', requireAuth, wrap(async (req, res) => {
+        const loaded = await loadUserModel(req.userId);
+        if (!loaded) return res.status(404).json({ error: 'User not found.' });
+        const { user } = loaded;
+        const tz = user.timezone;
+        const days = clampInt(req.query.days, 7, 1, 30);
+        const from = clampInt(req.query.from, 540, 0, 1439);
+        const to = clampInt(req.query.to, 1020, 1, 1440);
+        const minutes = clampInt(req.query.minutes, 30, 15, 12 * 60);
+        const weekends = req.query.weekends === '1';
+        if (to <= from) return res.status(400).json({ error: 'The end of the day must be after the start.' });
+
+        const now = Date.now();
+        const QUARTER = 15 * 60000;
+        const firstDay = dayNumber(now, tz);
+        const at = (day, min) => wallToUtc(day * DAY_MS + min * 60000, tz);
+        const busy = busyIntervals(user, now - DAY_MS, at(firstDay + days, 1440));
+        const clock = (ms) => new Date(ms).toLocaleTimeString('en-US', { timeZone: effectiveZone(tz, ms), hour: 'numeric', minute: '2-digit' });
+        const lines = [];
+        for (let day = firstDay; day < firstDay + days; day++) {
+            const weekday = new Date(day * DAY_MS).getUTCDay();
+            if (!weekends && (weekday === 0 || weekday === 6)) continue;
+            const start = Math.max(at(day, from), now), end = at(day, to);
+            if (end <= start) continue;
+            const free = invert(busy.filter(b => b.end > start && b.start < end), start, end)
+                .map(f => ({ start: Math.ceil(f.start / QUARTER) * QUARTER, end: Math.floor(f.end / QUARTER) * QUARTER }))
+                .filter(f => f.end - f.start >= minutes * 60000);
+            if (!free.length) continue;
+            const label = new Date(at(day, 720)).toLocaleDateString('en-US', { timeZone: effectiveZone(tz, at(day, 720)), weekday: 'short', month: 'short', day: 'numeric' });
+            lines.push(`${label}: ${free.map(f => `${clock(f.start)} to ${clock(f.end)}`).join(', ')}`);
+        }
+        const zone = tz.split('/').pop().replace(/_/g, ' ');
+        res.json({
+            text: lines.length ? `I'm free (${zone} time):\n${lines.join('\n')}` : '',
+            nothingOnFile: !user.customBlocks.length && !user.outlookBlocks.length
+        });
+    }));
+
     // ---- when is this person next free for N minutes? ---------------------------
     app.get('/api/schedule/next-free', requireAuth, wrap(async (req, res) => {
         const id = String(req.query.id || '');

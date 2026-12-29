@@ -93,6 +93,23 @@ db.serialize(() => {
     // What was typed to send a contact request (shown until it is accepted).
     addColumnIfMissing('friends', 'asked TEXT');
 
+    // Changing the password signs other sessions out (see requireAuth).
+    addColumnIfMissing('users', 'sessionVersion INTEGER DEFAULT 0');
+
+    // Calendars subscribed by address (calendarLinks.js). The address is a
+    // secret: it is never sent back to the browser or put in the data export.
+    db.run(`CREATE TABLE IF NOT EXISTS calendar_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT,
+    source TEXT,
+    url TEXT,
+    lastTry TEXT,
+    lastSync TEXT,
+    lastError TEXT,
+    eventCount INTEGER DEFAULT 0,
+    UNIQUE(user_id, source)
+  )`);
+
     // Each imported .ics carries its own "source" label (e.g. its file
     // name) so uploading a second calendar layers on top instead of
     // replacing the first - re-uploading a given source only refreshes

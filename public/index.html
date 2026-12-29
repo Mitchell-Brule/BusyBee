@@ -138,6 +138,16 @@
             </div>
 
             <div class="panel">
+                <h3>Link a calendar</h3>
+                <p class="panel-hint">Paste its private .ics address and BusyBee keeps it up to date. Google: the calendar's settings, "Secret address in iCal format". Outlook on the web: Settings, Calendar, Shared calendars, Publish a calendar, copy the ICS link.</p>
+                <input type="password" id="linkUrl" placeholder="https://... or webcal://..." aria-label="Calendar address" autocomplete="off">
+                <input type="text" id="linkName" placeholder="Name, e.g. Work" aria-label="Calendar name" maxlength="60">
+                <button id="addLinkBtn" class="btn-sm">Link calendar</button>
+                <div id="linkMsg" class="inline-msg" hidden></div>
+                <div id="linkList" class="source-list"></div>
+            </div>
+
+            <div class="panel">
                 <h3>Add your own</h3>
                 <p class="panel-hint">A one-off event that isn't part of any uploaded calendar.</p>
                 <div class="add-event-form">
@@ -229,6 +239,33 @@
                 <p class="panel-hint" style="margin-top:10px;">Bars are your busy time including grace periods. Tap a bar for details.</p>
                 <div id="weekDetail" class="cal-detail" aria-live="polite"></div>
             </div>
+
+            <div class="panel">
+                <h3>Send your free times</h3>
+                <p class="panel-hint">A short list to paste into a text or email. Only free times, never what you're doing.</p>
+                <div class="two-col">
+                    <div><label>Look ahead</label>
+                        <select id="ftDays">
+                            <option value="3">3 days</option>
+                            <option value="7" selected>1 week</option>
+                            <option value="14">2 weeks</option>
+                        </select></div>
+                    <div><label>At least</label>
+                        <select id="ftMinutes">
+                            <option value="30" selected>30 min</option>
+                            <option value="60">1 hour</option>
+                            <option value="120">2 hours</option>
+                        </select></div>
+                </div>
+                <div class="two-col">
+                    <div><label>Not before</label><input type="time" id="ftFrom" value="09:00"></div>
+                    <div><label>Not after</label><input type="time" id="ftTo" value="17:00"></div>
+                </div>
+                <label class="check-row"><input type="checkbox" id="ftWeekends"> Include weekends</label>
+                <button id="ftBtn" class="btn-sm">Copy my free times</button>
+                <div id="ftMsg" class="inline-msg" hidden></div>
+                <textarea id="ftText" rows="7" readonly hidden aria-label="Your free times"></textarea>
+            </div>
         </section>
 
         <!-- ---------- Settings ---------- -->
@@ -290,6 +327,13 @@
                 <div id="blockList" class="list"></div>
             </div>
             <div class="panel">
+                <h3>Change password</h3>
+                <input type="password" id="pwCurrent" placeholder="Current password" aria-label="Current password" autocomplete="current-password">
+                <input type="password" id="pwNext" placeholder="New password, 8 characters or more" aria-label="New password" autocomplete="new-password">
+                <button id="changePwBtn" class="btn-sm ghost">Change password</button>
+                <div id="pwMsg" class="inline-msg" hidden></div>
+            </div>
+            <div class="panel">
                 <h3>Your data</h3>
                 <p class="panel-hint">Download your routine, events, groups, plans and bookings as one file to keep.</p>
                 <button id="exportDataBtn" class="btn-sm ghost">Download my data</button>
@@ -301,5 +345,6 @@
 
 <script src="app.js"></script>
 <script src="plan.js"></script>
+<script src="extras.js"></script>
 </body>
 </html>
