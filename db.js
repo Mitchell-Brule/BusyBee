@@ -6,13 +6,26 @@ const path = require('path');
 // This will create a local file named 'busybee.db' in your folder
 const dbPath = process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.resolve(__dirname, 'busybee.db');
 
-const db = new sqlite3.Database(dbPath, (err) => {
+// A public copy is one anyone on the internet can sign up to (see README).
+const PUBLIC_SITE = process.env.PUBLIC_SITE === '1';
+const tursoUrl = process.env.TURSO_DATABASE_URL;
+// Without a hosted database a free host would lose every account on restart.
+if (PUBLIC_SITE && !tursoUrl) {
+    console.error('❌ PUBLIC_SITE=1 needs TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.');
+    process.exit(1);
+}
+
+const opened = (err) => {
     if (err) {
         console.error('❌ Error opening database', err.message);
     } else {
-        console.log('📦 Connected to the SQLite database');
+        console.log('📦 Connected to the database');
     }
-});
+};
+// BUSYBEE_DB_DRIVER=libsql runs the hosted driver on a local file, for tests.
+const db = tursoUrl || process.env.BUSYBEE_DB_DRIVER === 'libsql'
+    ? require('./db-remote').open({ url: tursoUrl || require('url').pathToFileURL(dbPath).href, authToken: process.env.TURSO_AUTH_TOKEN }, opened)
+    : new sqlite3.Database(dbPath, opened);
 
 // Promise-friendly helpers (sqlite3's own callback API gets unwieldy once
 // a route needs to join data from several tables, e.g. building a friend's
@@ -203,6 +216,9 @@ db.serialize(() => {
     // ("user-1") holding real calendar/routine data. Keep it in place,
     // unclaimed (no email/password) - the first real signup adopts it
     // in-place (see POST /api/auth/signup) so that data isn't orphaned.
+    // A public copy starts empty: no old local profile, no demo accounts.
+    if (PUBLIC_SITE) return;
+
     db.run(
         `INSERT OR IGNORE INTO users (id, name, timezone, bufferBefore, bufferAfter) VALUES (?, ?, ?, ?, ?)`,
         ['user-1', 'Mitchell', 'America/Vancouver', 15, 15]

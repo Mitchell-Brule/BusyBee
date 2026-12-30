@@ -25,7 +25,8 @@ if (!JWT_SECRET) {
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 3, fieldSize: 1000, parts: 5 } });
 
 // A tunnel on this computer may say who the visitor is; nothing else may.
-app.set('trust proxy', 'loopback');
+const PUBLIC_SITE = process.env.PUBLIC_SITE === '1';
+app.set('trust proxy', PUBLIC_SITE ? 1 : 'loopback');
 app.disable('x-powered-by');
 
 // Extension pages call this API cross-origin (chrome-extension://... ->
@@ -41,7 +42,7 @@ app.use((req, res, next) => {
     next();
 });
 // Through a tunnel only the booking page answers, unless REMOTE_APP=1.
-app.use(gate({ remoteApp: process.env.REMOTE_APP === '1' }));
+app.use(gate({ remoteApp: PUBLIC_SITE || process.env.REMOTE_APP === '1' }));
 app.use(express.json({ limit: '100kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -196,7 +197,7 @@ const noSignups = { error: 'Too many new accounts from the network. Try again la
 const signupLimiter = limiter({ windowMs: 60 * 60 * 1000, max: 5, message: noSignups, skip: isThisComputer });
 const signupTotal = limiter({ windowMs: 24 * 60 * 60 * 1000, max: 20, message: noSignups, skip: isThisComputer, keyGenerator: () => 'everyone' });
 function noInternetSignup(req, res, next) {
-    if (zoneOf(req) !== 'internet') return next();
+    if (PUBLIC_SITE || zoneOf(req) !== 'internet') return next();
     res.status(403).json({ error: 'New accounts can only be made on the computer running BusyBee or its own network.' });
 }
 const signupsInProgress = new Set();

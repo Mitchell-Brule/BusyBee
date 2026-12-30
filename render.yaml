@@ -1,0 +1,21 @@
+# BusyBee on Render's free plan, with the data in a free Turso database.
+services:
+  - type: web
+    name: busybee-app
+    runtime: node
+    plan: free
+    branch: smart-calendar-rewrite
+    buildCommand: npm ci --omit=dev
+    startCommand: node index.js
+    healthCheckPath: /api/status
+    envVars:
+      - key: NODE_VERSION
+        value: 24.13.0
+      - key: PUBLIC_SITE
+        value: "1"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false

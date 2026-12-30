@@ -46,7 +46,11 @@ function isHomeName(name) {
     return name !== '' && (!name.includes('.') || /\.(local|lan|home|internal|localdomain|home\.arpa)$/.test(name))
 }
 
+// On a hosted copy nobody is "at this computer".
+const isPublicSite = () => process.env.PUBLIC_SITE === '1'
+
 function zoneOf(req) {
+    if (isPublicSite()) return 'internet'
     const peer = plain(req.socket.remoteAddress)
     const host = hostName(req.headers.host)
     if (PROXY_HEADERS.some(h => h in req.headers) || !isNearby(peer) || !isHomeName(host)) return 'internet'
@@ -58,7 +62,8 @@ const isThisComputer = (req) => zoneOf(req) === 'computer'
 // on this computer (see "trust proxy"), and then only the entry that proxy
 // added. One IPv6 customer owns a whole /64, so that counts as one visitor.
 function visitorNet(req) {
-    const ip = plain(req.ip || req.socket.remoteAddress)
+    // Render sits behind Cloudflare, which sets this header itself.
+    const ip = plain((isPublicSite() && req.headers['cf-connecting-ip']) || req.ip || req.socket.remoteAddress)
     if (net.isIP(ip) !== 6) return ip
     const [head, tail] = ip.split('::')
     const groups = head ? head.split(':') : []

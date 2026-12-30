@@ -54,6 +54,9 @@ Open `http://<this PC's Wi-Fi address>:3000` on a phone on the same Wi-Fi. The s
 
 Use it that way only on a network you trust. On shared Wi-Fi (campus, café), either stop the server when you are done, or block it in Windows: *Windows Security, Firewall & network protection, Allow an app through firewall*, then untick **Public** for *Node.js JavaScript Runtime* (this blocks every Node server from the network, not only BusyBee; the extension and `http://localhost:3000` on this PC keep working).
 
+## Put it online for free (anyone can sign up)
+`render.yaml` runs BusyBee on Render's free plan with the data in a free Turso database, so nothing runs on your PC. Render needs `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`; it makes `JWT_SECRET` itself. `PUBLIC_SITE=1` opens sign-up to everyone and leaves out the local profile and demo accounts. The free server sleeps after about 15 idle minutes, so the first visit is slow and linked calendars only refresh while it is awake. Email addresses are not verified.
+
 ## Calendars and time zones
 Imports expand repeating events from 60 days back to 400 days ahead, so re-import now and then. British Columbia stopped changing clocks in November 2026; `tz.js` corrects older Node.js releases until you update Node.
 
